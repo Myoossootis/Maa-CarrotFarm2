@@ -59,6 +59,10 @@ test('verified package 90 decodes fields, orchards and feed-limited ranches',()=
   const current100=productionOf(inventory(),{...config,version:'100'},1100);
   assert.equal(current100.complete,true);
   assert.equal(current100.buildings[0].complete,true);
+  const current108=productionOf(inventory(),{...config,version:'108'},1100);
+  assert.equal(current108.complete,true);
+  assert.equal(current108.semanticsPackageVersion,'108');
+  assert.equal(decodeSlot('205_1000_1_4',[10800],{...config,version:'108'},11692,0).status,'mature');
   const bogus=productionOf(inventory(),{...config,version:'101'},1100);
   assert.equal(bogus.complete,false);
   assert.equal(bogus.semanticsPackageVersion,null);
@@ -105,6 +109,27 @@ function inventory(raw='103_1000_0_40#0_0_0_41',map=''){
     {uid:12,itemId:5474,type:4,count:2,extra:{r_id:'11',datas_list:raw,datas_map:map}},
     {uid:13,itemId:2009,type:6,count:1,extra:{r_id:'11'}}]};
 }
+
+test('108 only accepts bare feed indices for intact unstarted cattle, never as empty pens',()=>{
+  const current={...config,version:'108',outputs:new Map(config.outputs)};
+  current.outputs.set(201,{id:201,item_id:173,type:5,cd:300});
+  function read(raw,map='0#1',cfg=current){
+    const data=inventory(raw,map);
+    data.records[0].itemId=17;
+    return productionOf(data,cfg,2000);
+  }
+  const raw='201_0_1_440#201_0_1_426';
+  const data=read(raw);
+  assert.equal(data.complete,true);
+  assert.equal(data.states.needs_feed,2);
+  assert.equal(data.states.empty,0);
+  assert.equal(data.buildings[0].slots[0].matureAtUnix,null);
+  for(const bad of [read(raw,'0#0'),read(raw,'0#2'),read(raw.replace('_0_','_100_')),
+                    read(raw,'0#1',{...current,version:'100'}),read(raw.replace('201','205'))]){
+    assert.equal(bad.complete,false);
+    assert.equal(bad.states.unknown,2);
+  }
+});
 
 test('parent decoration links select production carriers, not staff records; raw zero-based positions remain stable',()=>{
   const data=productionOf(inventory(),config,1100);

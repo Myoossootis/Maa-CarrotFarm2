@@ -56,24 +56,26 @@ class LionUIReplayTests(unittest.TestCase):
         self.assertEqual(ui.text(vision.UPGRADE),'升级')
         self.assertEqual(ui.text(vision.REFRESH),'刷新任务')
 
-    def test_accept_preflight_checks_exact_condition_and_bells_before_badge_input(self):
+    def test_unidentified_or_star_task_never_reaches_acceptance(self):
         ui=self.ui(image('unclaimed_detail',50,875))
-        self.assertEqual(ui.text(vision.DETAIL_TEXT),'收获96个甘蔗')
-        self.assertEqual(ui.text(vision.DETAIL_BELLS),'21')
         ui.check_detail=Mock()
-        task=dict(slot=66,text='收获96个甘蔗',bellReward=dict(count=22),isUpgraded=False,upgrader=None)
-        with patch.object(vision,'post_click_normalized') as click, self.assertRaisesRegex(RuntimeError,'条件／铃铛'):
+        task=dict(slot=66,uid=90,taskItemId=99,status='unclaimed',requirement=dict(kind='star_orders'))
+        with patch.object(vision,'post_click_normalized') as click, self.assertRaisesRegex(RuntimeError,'任务身份'):
             ui.check_accept(task)
         click.assert_not_called()
 
     def test_reservation_tooltip_cannot_be_overridden_by_an_old_base_cache(self):
-        ui=object.__new__(vision.LionUI);ui.check_detail=Mock();ui.controller=Mock();ui.frame=Mock()
-        task=dict(slot=66,text='收获96个甘蔗',bellReward=dict(count=21),isUpgraded=False,upgrader=None)
-        ui.text=Mock(side_effect=['收获96个甘蔗','21','接受','家族成员成员乙升级了任务'])
+        ui=object.__new__(vision.LionUI);ui.check_detail=Mock();ui.controller=Mock()
+        before=np.zeros((1358,720,3),dtype=np.uint8)
+        after=before.copy();after[740:818,100:600]=180
+        ui.frame=Mock(side_effect=[before,after])
+        task=dict(slot=66,uid=90,taskItemId=99,status='unclaimed',requirement=dict(kind='regular_harvest'))
+        ui.text=Mock(return_value='接受')
         click=Mock();click.return_value.wait.return_value.succeeded=True
         with patch.object(vision,'post_click_normalized',click),patch.object(vision.time,'sleep'):
             with self.assertRaises(vision.ReservationConflict):ui.check_accept(task)
-        self.assertEqual(click.call_count,2)  # open and close tooltip, no acceptance
+        self.assertEqual(click.call_count,2)
+        self.assertEqual(ui.text.call_count,1)
 
     def test_contribution_numeric_identity_requires_all_three_values_in_one_row(self):
         ui=object.__new__(vision.LionUI);ui.frame=Mock(return_value=np.zeros((1353,720,3),dtype=np.uint8))
@@ -87,15 +89,39 @@ class LionUIReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'页面改变'):
             ui.verify_period_row(dict(completed=2,points=164,selfLevel=48,identityTripleUnique=True))
 
-    def test_real_maa_refresh_panel_accepts_voucher_icon_despite_static_pearl_copy(self):
-        frame=image('refresh_panel',40,220);ui=self.ui(frame);ui.click_label=Mock()
+    def test_unique_pair_requires_repeat_if_level_is_illegible(self):
+        ui=object.__new__(vision.LionUI)
+        ui.frame=Mock(return_value=np.zeros((1358,720,3),dtype=np.uint8))
+        hit=SimpleNamespace(box=(0,100,20,30))
+        result=SimpleNamespace(nodes=[SimpleNamespace(recognition=SimpleNamespace(filtered_results=[hit]))])
+        ui.tasker=Mock()
+        ui.tasker.post_recognition.return_value.wait.return_value.get.return_value=result
+        counter=dict(completed=5,points=416,selfLevel=51,identityTripleUnique=True,scorePairUnique=True)
+        ui.text=Mock(side_effect=['','416','5','416'])
+        ui.verify_period_row(counter)
+        self.assertEqual(ui.frame.call_count,2)
+        ui.text=Mock(side_effect=['','416','5','415'])
+        ui.board_visible=Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError,'页面改变'):
+            ui.verify_period_row(counter)
+
+    def test_refresh_uses_local_cost_and_only_locates_the_control(self):
+        frame = image('refresh_panel',40,220)
+        for y in (514,660):
+            frame[y+39:y+81,475:590]=0
+            frame[y-4:y+80,84:428]=0
+        ui=self.ui(frame)
+        ui.click_label=Mock()
         for cost in (2,20):
-            with self.subTest(cost=cost):ui.refresh(cost)
+            ui.refresh(cost)
         self.assertEqual(ui.click_label.call_count,2)
-        for y in (514,660):frame[y+31:y+81,475:530]=0
-        ui.click_label.reset_mock()
-        with self.assertRaisesRegex(RuntimeError,'礼券图标'):ui.refresh(20)
-        ui.click_label.assert_not_called()
+        for cost in (0,1,22):
+            with self.assertRaises(RuntimeError):
+                ui.refresh(cost)
+        ui.text=Mock(side_effect=['刷新出新的任务','购买'])
+        with self.assertRaises(RuntimeError):
+            ui.refresh(2)
+        self.assertEqual(ui.click_label.call_count,2)
 
     def test_real_high_bell_warning_matches_both_buttons_and_current_amount(self):
         ui=self.ui(image('high_bell_hint',30,394))
@@ -113,16 +139,19 @@ class LionUIReplayTests(unittest.TestCase):
             self.assertEqual(result,kind!='star_orders')
             self.assertEqual(ui.click_label.call_args_list[-1].args[0],button)
 
-    def test_upgrade_confirmation_requires_exact_reward_cost_and_vouchers(self):
-        task=dict(upgrade=dict(bellReward=dict(count=82)))
-        ui=object.__new__(vision.LionUI);ui.click_label=Mock()
-        for text in ('是否消耗80珍珠升级任务，奖励增加到82铃铛。','是否消耗81狮王争霸赛礼券升级任务，奖励增加到82铃铛。',
-                     '是否消耗80狮王争霸赛礼券升级任务，奖励增加到84铃铛。'):
-            ui.text=Mock(return_value=text)
-            with self.subTest(text=text),self.assertRaises(RuntimeError):ui.upgrade(task,80)
+    def test_upgrade_checks_local_voucher_item_target_and_confirm_controls(self):
+        task=dict(upgrade=dict(taskItemId=84,bellReward=dict(count=82)),canUpgrade=True,upgradeItemId=84,
+                  upgradeCost=dict(itemId=4030,count=80))
+        ui=object.__new__(vision.LionUI);ui.click_label=Mock();ui.frame=Mock()
+        for changed in (dict(upgradeCost=dict(itemId=2,count=80)),dict(upgradeItemId=81),
+                        dict(upgradeCost=dict(itemId=4030,count=79)),dict(canUpgrade=False)):
+            with self.subTest(changed=changed),self.assertRaises(RuntimeError):
+                ui.upgrade(dict(task,**changed),80)
         ui.click_label.assert_not_called()
-        ui.text=Mock(return_value='是否消耗80狮王争霸赛礼券升级任务，升级后难度增加，奖励增加到82铃铛。')
-        ui.upgrade(task,80);ui.click_label.assert_called_once_with('确认',vision.CONFIRM)
+        ui.text=Mock(side_effect=['取消','确认'])
+        ui.upgrade(task,80)
+        ui.click_label.assert_called_once_with('确认',vision.CONFIRM)
+        self.assertEqual(ui.text.call_count,2)
 
     def test_restart_cancels_known_unpaid_dialog_instead_of_confirming_or_navigating_blindly(self):
         task=dict(slot=66,bellReward=dict(count=51))
@@ -182,3 +211,29 @@ class LionUIReplayTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+class FamilyBoardLoadTests(unittest.TestCase):
+    def test_cold_information_tab_waits_then_switches_only_once(self):
+        empty=np.zeros((1358,720,3),np.uint8)
+        loaded=empty.copy()
+        loaded[350:750]=255
+        ui=object.__new__(vision.LionUI)
+        ui.frame=Mock(side_effect=[empty,empty,loaded,loaded,loaded])
+        ui.text=Mock(side_effect=['功能','','信息','功能','','功能','狮王争霸'])
+        ui.click_label=Mock()
+        ui.board_visible=Mock(side_effect=[False,True])
+        with patch.object(vision.time,'sleep'):
+            ui.open_family_lion()
+        self.assertEqual([call.args[0] for call in ui.click_label.call_args_list],['功能','狮王争霸'])
+        self.assertIs(ui.click_label.call_args_list[0].kwargs['frame'],loaded)
+
+    def test_visible_entry_is_not_toggled_away(self):
+        ui=object.__new__(vision.LionUI)
+        frame=np.zeros((1358,720,3),np.uint8)
+        frame[350:750]=255
+        ui.frame=Mock(return_value=frame)
+        ui.text=Mock(side_effect=['功能','狮王争霸'])
+        ui.click_label=Mock()
+        ui.board_visible=Mock(return_value=True)
+        ui.open_family_lion()
+        self.assertEqual([call.args[0] for call in ui.click_label.call_args_list],['狮王争霸'])

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; object-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>萝卜家园自动化</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside>
+  <div class="brand"><img src="seal.svg" alt=""><div>萝卜家园<small>CARROT FARM</small></div></div>
+  <nav id="nav"></nav>
+  <div class="sidefoot">
+    <button id="open" disabled title="会请求电脑版微信打开游戏窗口，可能切到前台">打开游戏</button>
+    <div class="version"><button class="plain" id="connection" disabled title="重新读取农场数据">等待读取</button><span id="version"></span></div>
+  </div>
+</aside>
+<main>
+  <header><h1 id="heading">狮王任务</h1>
+    <div class="tools"><span id="phase" class="tag idle">正在连接</span>
+    <button id="track" class="primary" disabled>开始只读跟踪</button>
+    <button class="primary" id="start" hidden disabled>开始运行</button>
+    <button id="pause" hidden disabled>暂停</button><button class="stop" id="stop" hidden disabled>结束</button></div>
+  </header>
+  <div id="notice" role="alert" hidden></div>
+  <div id="content"><p>正在读取任务模板…</p></div>
+</main>
+<dialog id="modal"></dialog>
+<div id="toast" role="status" hidden></div>
+<script src="ui.js"></script>
+</body></html>

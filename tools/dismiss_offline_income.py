@@ -7,14 +7,14 @@ from maa.pipeline import JOCR, JRecognitionType
 
 try:
     from .configure_field_employee import (
-        RESOURCE, Win32Controller, MaaWin32ScreencapMethodEnum,
-        MaaWin32InputMethodEnum, Resource, Tasker, find_window, screenshot,
+        RESOURCE, Win32Controller,
+        Resource, Tasker, find_window, screenshot,
     )
     from .maa_frame_normalize import post_click_normalized
 except ImportError:
     from configure_field_employee import (
-        RESOURCE, Win32Controller, MaaWin32ScreencapMethodEnum,
-        MaaWin32InputMethodEnum, Resource, Tasker, find_window, screenshot,
+        RESOURCE, Win32Controller,
+        Resource, Tasker, find_window, screenshot,
     )
     from maa_frame_normalize import post_click_normalized
 
@@ -73,10 +73,7 @@ def dismiss_offline_income(controller, tasker):
 
 
 def main():
-    controller = Win32Controller(hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage)
+    controller = Win32Controller(hWnd=find_window())
     resource, tasker = Resource(), Tasker()
     try:
         tasker.set_save_draw(False)

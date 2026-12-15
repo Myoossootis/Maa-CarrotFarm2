@@ -10,8 +10,11 @@ import time
 import re
 
 import cv2
-from maa.controller import Win32Controller
-from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+
+if __package__:
+    from .game_controller import Win32Controller
+else:
+    from game_controller import Win32Controller
 from maa.resource import Resource
 from maa.tasker import Tasker
 
@@ -218,51 +221,18 @@ def _acceptance_confirmed(tasker: Tasker, controller: Win32Controller) -> bool:
 
 
 
-def reward_overlay_visible(frame) -> bool:
-    template = cv2.imread(
-        str(RESOURCE / "image/navigation/normal_order_reward_continue.png")
-    )
-    if template is None:
-        raise RuntimeError("missing normal-order reward overlay template")
-    roi = frame[900:1250, 80:640]
-    if roi.size == 0 or template.size == 0:
-        return False
-    return cv2.minMaxLoc(cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED))[1] >= 0.85
+try:
+    from . import order_board_helpers as _board
+except ImportError:
+    import order_board_helpers as _board
+
+reward_overlay_visible = _board.reward_overlay_visible
+_claim_reward_button = _board._claim_reward_button
 
 
 def dismiss_reward_overlay(controller: Win32Controller) -> bool:
-    if not reward_overlay_visible(screenshot(controller)):
-        return False
-    for _ in range(4):
-        if not post_click_normalized(controller, 360, 1100).wait().succeeded:
-            raise RuntimeError("reward overlay dismissal failed")
-        # One blank-area click is enough. A second click can hit the phone
-        # after the overlay disappears and leave another modal open.
-        time.sleep(0.5)
-        if not reward_overlay_visible(screenshot(controller)):
-            return True
-    raise RuntimeError("reward overlay remained visible")
-
-
-def _claim_reward_button(frame):
-    template = cv2.imread(str(RESOURCE / "image/navigation/normal_order_claim_reward.png"))
-    if template is None:
-        raise RuntimeError("missing normal-order reward template")
-    x, y, width, height = 160, 1060, 400, 180
-    scores = cv2.matchTemplate(
-        frame[y : y + height, x : x + width], template, cv2.TM_CCOEFF_NORMED
-    )
-    _, score, _, position = cv2.minMaxLoc(scores)
-    if score < 0.9:
-        return None
-    target_x = x + position[0] + template.shape[1] // 2
-    target_y = y + position[1] + template.shape[0] // 2
-    patch = frame[y + position[1]:y + position[1] + template.shape[0],
-                  x + position[0]:x + position[0] + template.shape[1]]
-    # Normalized template scores also match a dark button behind a modal.
-    if float(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)[:, :, 2].mean()) < 150:
-        return None
-    return target_x, target_y
+    return _board.dismiss_reward_overlay(controller, visible=reward_overlay_visible,
+                                         capture=screenshot, click=post_click_normalized)
 
 
 def claim_order_record_reward(tasker, controller, frame, timeout=8):
@@ -385,12 +355,7 @@ def main() -> int:
     if pending_delivery and pending_delivery['status'] != 'completed':
         pending_delivery = delivery.recover(pending_delivery, startup_data)
     products = load_products()
-    controller = Win32Controller(
-        hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage,
-    )
+    controller = Win32Controller(hWnd=find_window())
     resource = Resource()
     tasker = Tasker()
     submitted: list[dict] = []

@@ -18,6 +18,8 @@ from tools.ui_worker import workflow_lock
 
 SUPPORTED = {
     'RunLionLoop': 'RunLionLoop',
+    'RunFarmReset': 'RunFarmReset',
+    'RunLionRestaurant': 'RunLionRestaurant',
     'RunLionAcquisition': 'RunLionAcquisition',
     'RunOwnLionUP': 'RunOwnLionUP',
     'RunDailyBatchOrders': 'RunDailyOrders', 'RunDailyPartyOrders': 'RunDailyOrders',
@@ -77,20 +79,28 @@ class LocalContext:
 
 
 def check_business_version(request):
-    """Open the game if needed, then check semantics before task navigation."""
+    """Require an existing window. Only the explicit open button may launch it."""
     entry = request['entry']
     if entry == 'RunShortCyclePreview' or (
             entry == 'RunShortCycle' and request['options']['周期运行模式'] == '仅预览'):
         return
-    from tools.game_launcher import ensure_open
+    from tools.game_launcher import require_open
     from tools.task_control import check_cancelled
-    ensure_open(check_cancelled=check_cancelled)
+    check_cancelled()
+    require_open()
     if entry in ('ManualPlantingPreflight', 'CloseOfflineIncome'):
         return
     from tools import decoded_runtime as decoded
     data = decoded.snapshot()
-    if entry in ('RunLionLoop', 'RunLionAcquisition', 'RunOwnLionUP') and data.get('packageVersion') != '100':
-        raise decoded.DecodeError('狮王业务仅核对客户端100，未发送游戏输入')
+    if entry in ('RunFarmReset','RunLionRestaurant'):
+        decoded.validate(data)
+        if data.get('packageVersion') != '108':
+            raise decoded.DecodeError('农田复原和餐厅定向接取仅支持已核对的客户端108')
+        return
+    if entry in ('RunLionLoop', 'RunLionAcquisition', 'RunOwnLionUP'):
+        if data.get('packageVersion') not in decoded.VERIFIED_LION_PACKAGES:
+            raise decoded.DecodeError('狮王业务仅核对客户端100、108，未发送游戏输入')
+        return
     if entry in ('RunDailyBatchOrders', 'RunDailyPartyOrders', 'RunDailyTakeoutOrders'):
         kinds = ('party', 'takeout') if entry == 'RunDailyBatchOrders' else (
             'party' if entry == 'RunDailyPartyOrders' else 'takeout',)

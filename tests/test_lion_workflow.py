@@ -56,6 +56,44 @@ class LionReadinessTests(unittest.TestCase):
         self.assertIsNone(row['progress']['current'])
         self.assertTrue(any('进度未知' in b for b in row['blockers']))
 
+    def test_personal_task_without_its_board_owner_cannot_suggest_a_replacement(self):
+        data = fixture()
+        data['familyContext']['personalTasks'] = [dict(status=1,slotUid=1003,taskItemId=5451)]
+        result = review(data, now=NOW)
+        self.assertFalse(result['candidates'])
+        self.assertIn('不一致', lines(result))
+        data['family']['tasks'][2].update(acceptor=dict(uid=7), status='occupied')
+        self.assertEqual(review(data, now=NOW)['ownTasks'][0]['slot'],3)
+        data['family']['tasks'][1].update(acceptor=dict(uid=7), status='occupied')
+        self.assertFalse(review(data, now=NOW)['candidates'])
+
+    def test_period_target_suppresses_new_candidates(self):
+        data = fixture()
+        data['family']['period']=dict(source='shared_3921_and_3972',selfUid=7,season=126,
+                                     status=1,endsUnix=int(NOW)+3600,completed=26,points=2140)
+        result = review(data,now=NOW)
+        self.assertFalse(result['candidates'])
+        self.assertIn('26',result['next'])
+
+    def test_review_checks_the_required_worker_after_upgrade(self):
+        data = fixture()
+        row = data['family']['tasks'][0]
+        row['upgrade'] = dict(isRare=True,requirement=dict(kind='party_takeout',staffItemId=998))
+        row.update(isRare=False, canUpgrade=True)
+        result = review(data,now=NOW)
+        first = next(x for x in result['candidates'] if x['slot']==1)
+        self.assertFalse(first['staffOwned'])
+        self.assertTrue(any('未拥有' in s for s in first['blockers']))
+
+    def test_invalid_upgrade_does_not_fall_back_to_base_or_keep_earlier_candidates(self):
+        for upgrade in (None, 'invalid', dict(requirement='invalid')):
+            with self.subTest(upgrade=upgrade):
+                data = fixture()
+                data['family']['tasks'][6].update(canUpgrade=True, upgrade=upgrade)
+                result = review(data, now=NOW)
+                self.assertFalse(result['candidates'])
+                self.assertIn('待核对', result['next'])
+
     def test_staff_missing_or_on_wrong_post_and_star_tasks_are_explicit(self):
         data = fixture()
         data['familyContext']['staff'][0]['posts'] = [dict(buildingItemId=12)]

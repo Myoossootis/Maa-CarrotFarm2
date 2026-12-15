@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from contextlib import contextmanager
+from contextvars import ContextVar
 from ctypes import wintypes
 from pathlib import Path
 
@@ -29,6 +32,11 @@ try:
     from .task_control import check_cancelled, atomic_input
 except ImportError:
     from task_control import check_cancelled, atomic_input
+
+# CLI scripts and package entry points must share offsets, exception types,
+# and the single native-input guard for the lifetime of a worker.
+sys.modules.setdefault('maa_frame_normalize', sys.modules[__name__])
+sys.modules.setdefault('tools.maa_frame_normalize', sys.modules[__name__])
 
 EXPECTED_WIDTH = 720
 EXPECTED_HEIGHT = 1358
@@ -50,8 +58,12 @@ _WM_MOUSEMOVE = 0x0200
 _WM_LBUTTONDOWN = 0x0201
 _WM_LBUTTONUP = 0x0202
 _MK_LBUTTON = 0x0001
+_RENDER_CHILD_CLASS = "Chrome_RenderWidgetHostHWND"
 
 _SAFE_INPUTS_INSTALLED = False
+_gesture = ContextVar('game_window_during_input', default=None)
+# Isolated processes own one UI run. Never auto-resume after a detected activation.
+_activation_observed = False
 _UNSAFE_INPUT_NAMES = (
     "post_click",
     "post_swipe",
@@ -137,6 +149,9 @@ def _controller_hwnd(controller) -> int:
     hwnd = info.get("hwnd") if isinstance(info, dict) else None
     if not hwnd:
         raise RuntimeError("Win32 controller hwnd missing; connect FramePool controller first")
+    verify = getattr(controller, 'require_bound_window', None)
+    if verify is not None and verify() != int(hwnd):
+        raise BackgroundInputBlocked('控制器与原游戏窗口不一致，未发送输入')
     return int(hwnd)
 
 
@@ -155,24 +170,12 @@ def _screenshot_to_client(x: int, y: int, client_w: int, client_h: int) -> tuple
     return int(x * client_w / fw), int(y * client_h / fh)
 
 
-def _window_title(hwnd: int) -> str:
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    title = ctypes.create_unicode_buffer(256)
-    if not hwnd:
-        return ""
-    user32.GetWindowTextW(wintypes.HWND(hwnd), title, len(title))
-    return title.value
-
-
 def _log_fg_event(event: dict) -> Path:
     FG_STEAL_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     event = {"time": datetime.now().astimezone().isoformat(timespec='milliseconds'), **event}
-    path = FG_STEAL_DIR / f"fg_{stamp}_{os.getpid()}.json"
-    path.write_text(json.dumps(event, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    latest = FG_STEAL_DIR / "latest.json"
-    latest.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    # Retain one bounded receipt per outcome, never private window titles.
+    path = FG_STEAL_DIR / ('last_activation.json' if event.get('game_activated') else 'last_switch.json')
+    path.write_text(json.dumps(event,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     return path
 
 
@@ -220,11 +223,14 @@ def post_click_postmessage_only(hwnd: int, client_x: int, client_y: int) -> bool
     hwnd_c = wintypes.HWND(hwnd)
     if not user32.PostMessageW(hwnd_c, _WM_MOUSEMOVE, 0, lp):
         return False
-    time.sleep(0.01)
+    # Separate hover, press and release across background renderer frames.
+    _check_during_wait(.12)
+    check_cancelled()
+    _check_press(user32, hwnd)
     if not user32.PostMessageW(hwnd_c, _WM_LBUTTONDOWN, _MK_LBUTTON, lp):
         return False
     try:
-        time.sleep(0.03)
+        _check_during_wait(.16)
     finally:
         # A cancellation during the press must still release the button.
         released = bool(user32.PostMessageW(hwnd_c, _WM_LBUTTONUP, 0, lp))
@@ -233,7 +239,7 @@ def post_click_postmessage_only(hwnd: int, client_x: int, client_y: int) -> bool
 
 @atomic_input()
 def post_click_normalized(controller, x: int, y: int):
-    """Click in screenshot/template coordinates without stealing foreground.
+    """Click in screenshot/template coordinates and watch for host activation.
 
     Does **not** call controller.post_click (Maa MessageInput), which posts
     WM_ACTIVATE before every touch and can make 萝卜家园2 take focus.
@@ -243,21 +249,25 @@ def post_click_normalized(controller, x: int, y: int):
     hwnd = _controller_hwnd(controller)
     with _lock_foreground(hwnd) as foreground_before:
         cx, cy = to_controller_xy(x, y)
-        hwnd = _controller_hwnd(controller)
+        if hwnd != _controller_hwnd(controller):
+            raise BackgroundInputBlocked('游戏窗口发生变化，未点击')
         client_w, client_h = _client_size(hwnd)
         mx, my = _screenshot_to_client(cx, cy, client_w, client_h)
         target, mx, my = _render_input_target(hwnd, mx, my)
+        _check_foreground(foreground_before,hwnd)
         ok = post_click_postmessage_only(target, mx, my)
-        time.sleep(0.05)
+        # Chromium processes the queued press and release asynchronously.
+        _check_during_wait(.85)
     after = _foreground_window()
+    if after == hwnd:
+        _stop_after_activation(hwnd)
     if after != foreground_before:
         evidence = _log_fg_event(
             {
                 "event": "foreground_changed_after_click",
                 "before_hwnd": foreground_before,
-                "before_title": _window_title(foreground_before),
                 "after_hwnd": after,
-                "after_title": _window_title(after),
+                "game_activated": after == hwnd,
                 "game_hwnd": hwnd,
                 "render_hwnd": target,
                 "client_xy": [mx, my],
@@ -284,7 +294,10 @@ def post_swipe_postmessage_only(hwnd: int, start: tuple[int, int], end: tuple[in
         return bool(user32.PostMessageW(target, message, flags, (point[1] << 16) | (point[0] & 0xFFFF)))
 
     check_cancelled()
-    if not post(_WM_MOUSEMOVE, 0) or not post(_WM_LBUTTONDOWN, _MK_LBUTTON):
+    if not post(_WM_MOUSEMOVE, 0):
+        return False
+    _check_press(user32, hwnd)
+    if not post(_WM_LBUTTONDOWN, _MK_LBUTTON):
         return False
     try:
         steps = max(1, duration_ms // 25)
@@ -293,7 +306,7 @@ def post_swipe_postmessage_only(hwnd: int, start: tuple[int, int], end: tuple[in
             point = tuple(round(a + (b - a) * step / steps) for a, b in zip(start, end))
             if not post(_WM_MOUSEMOVE, _MK_LBUTTON):
                 return False
-            time.sleep(duration_ms / steps / 1000)
+            _check_during_wait(duration_ms / steps / 1000)
     finally:
         released = post(_WM_LBUTTONUP, 0)
     return released
@@ -312,16 +325,19 @@ def post_swipe_normalized(controller, x1: int, y1: int, x2: int, y2: int, durati
         mapped = [_render_input_target(hwnd, *point) for point in points]
         if mapped[0][0] != mapped[1][0]:
             raise RuntimeError("employee drag must remain within one render child")
+        _check_foreground(foreground_before,hwnd)
         ok = post_swipe_postmessage_only(mapped[0][0], mapped[0][1:], mapped[1][1:], duration_ms)
+        _check_during_wait(.85)
     after = _foreground_window()
+    if after == hwnd:
+        _stop_after_activation(hwnd)
     if after != foreground_before:
         evidence = _log_fg_event(
             {
                 "event": "foreground_changed_after_swipe",
                 "before_hwnd": foreground_before,
-                "before_title": _window_title(foreground_before),
                 "after_hwnd": after,
-                "after_title": _window_title(after),
+                "game_activated": after == hwnd,
                 "game_hwnd": hwnd,
                 "render_hwnd": mapped[0][0],
                 "input_delivered": bool(ok),
@@ -340,17 +356,61 @@ def _foreground_window() -> int:
     return int(user32.GetForegroundWindow() or 0)
 
 
+class BackgroundInputBlocked(RuntimeError):
+    """Window unavailable before dispatch. No input was posted."""
+
+
+class GameActivated(RuntimeError):
+    """A gesture may have taken effect. Never discard its pending receipt."""
+
+
+def _stop_after_activation(hwnd):
+    global _activation_observed
+    if not _activation_observed:
+        _activation_observed = True
+        _log_fg_event(dict(event='game_foreground_during_gesture', game_hwnd=hwnd,
+                           game_activated=True, input_replayed=False, policy='stop_and_reconcile'))
+    raise GameActivated('操作期间游戏切到前台。本次执行器不再输入，保留操作记录，恢复前先核对结果。')
+
+
+def _check_press(user32, target):
+    scope = _gesture.get()
+    if scope is None:
+        return
+    game, foreground = scope
+    user32.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+    user32.IsChild.restype = wintypes.BOOL
+    if (user32.IsIconic(wintypes.HWND(game))
+            or not user32.IsChild(wintypes.HWND(game), wintypes.HWND(target))):
+        raise BackgroundInputBlocked('按下前游戏窗口已变化，未按下')
+    _check_foreground(foreground, game)
+
+
+def _check_during_wait(seconds):
+    """Sample only the target HWND. No window titles, hooks or focus restoration."""
+    scope = _gesture.get()
+    if scope is None:
+        time.sleep(seconds)
+        return
+    game, _ = scope
+    start = time.monotonic()
+    steps = max(1, math.ceil(seconds / .025))
+    for step in range(1, steps + 1):
+        delay = start + seconds * step / steps - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        if _foreground_window() == game:
+            _stop_after_activation(game)
+
+
 @contextmanager
 def _lock_foreground(hwnd: int):
-    """Prevent the game from activating while posting directly to its renderer.
-
-    A disabled top-level window cannot be activated. Its renderer still handles
-    posted messages. Restore the original enabled state even on stop/failure.
-    Do not attach input queues or require foreground-process lock privileges.
-    """
+    """Limit activation attempts. The host may still activate itself."""
+    if _activation_observed:
+        _stop_after_activation(hwnd)
     foreground = _foreground_window()
     if not foreground:
-        raise RuntimeError("no foreground window; no input sent")
+        raise BackgroundInputBlocked("no foreground window; no input sent")
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.IsWindowEnabled.argtypes = [wintypes.HWND]
     user32.IsWindowEnabled.restype = wintypes.BOOL
@@ -358,21 +418,83 @@ def _lock_foreground(hwnd: int):
     user32.EnableWindow.restype = wintypes.BOOL
     if not user32.IsWindowEnabled(wintypes.HWND(hwnd)):
         raise RuntimeError("game window already disabled; no input sent")
-    suppress_activation = foreground != hwnd
+    if foreground == hwnd:
+        raise BackgroundInputBlocked("游戏正位于前台，已停止后台输入")
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    if user32.IsIconic(wintypes.HWND(hwnd)):
+        raise BackgroundInputBlocked("游戏已最小化，未发送后台输入")
+    _check_foreground(foreground,hwnd)
+    token = _gesture.set((hwnd, foreground))
     try:
-        if suppress_activation:
-            user32.EnableWindow(wintypes.HWND(hwnd), False)
-            if user32.IsWindowEnabled(wintypes.HWND(hwnd)):
-                raise RuntimeError("could not prevent game activation; no input sent")
-        yield foreground
+        with _no_activate(user32, hwnd):
+            try:
+                user32.EnableWindow(wintypes.HWND(hwnd), False)
+                if user32.IsWindowEnabled(wintypes.HWND(hwnd)):
+                    raise RuntimeError("could not prevent game activation; no input sent")
+                yield foreground
+            finally:
+                user32.IsWindow.argtypes = [wintypes.HWND]
+                user32.IsWindow.restype = wintypes.BOOL
+                if user32.IsWindow(wintypes.HWND(hwnd)):
+                    user32.EnableWindow(wintypes.HWND(hwnd), True)
+            # Keep NOACTIVATE while the host processes its delayed WM_ENABLE.
+            _check_during_wait(.22)
     finally:
-        if suppress_activation:
-            user32.EnableWindow(wintypes.HWND(hwnd), True)
+        _gesture.reset(token)
 
 
-def _reject_wechat_foreground() -> None:
-    """Deprecated no-op: safe clicks no longer refuse WeChat/game FG."""
-    return None
+@contextmanager
+def _no_activate(user32, hwnd):
+    """Temporarily suppress activation of the game only. Preserve other style changes."""
+    index, no_activate = -20, 0x08000000  # GWL_EXSTYLE, WS_EX_NOACTIVATE
+    get, put = user32.GetWindowLongW, user32.SetWindowLongW
+    get.argtypes = [wintypes.HWND, ctypes.c_int]
+    get.restype = wintypes.DWORD
+    put.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.DWORD]
+    put.restype = wintypes.DWORD
+    handle = wintypes.HWND(hwnd)
+
+    def read_style():
+        ctypes.set_last_error(0)
+        style = get(handle, index)
+        if not style and ctypes.get_last_error():
+            raise ctypes.WinError(ctypes.get_last_error())
+        return style
+
+    initial = read_style()
+    if initial & no_activate:
+        yield
+        return
+    try:
+        put(handle, index, initial | no_activate)
+        if not read_style() & no_activate:
+            raise RuntimeError('后台窗口保护未生效，未发送输入')
+        yield
+    finally:
+        # Change exactly the bit we added. Never manipulate the active
+        # application, reposition the game, or restore foreground by force.
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        if not user32.IsWindow(handle):
+            raise RuntimeError('游戏窗口已关闭或被微信重建，保留操作记录，未跟随新窗口')
+        current = read_style()
+        if current & no_activate:
+            put(handle, index, current & ~no_activate)
+            if read_style() & no_activate:
+                raise RuntimeError('游戏窗口原样式未恢复，停止输入')
+
+
+def unsafe_foreground(foreground, game):
+    return not foreground or foreground == game
+
+
+def _check_foreground(foreground, game) -> None:
+    current = _foreground_window()
+    if current != foreground:
+        raise BackgroundInputBlocked('前台窗口正在切换，未发送输入')
+    if unsafe_foreground(current, game):
+        raise BackgroundInputBlocked('游戏位于前台，等待游戏返回后台')
 
 
 def _render_input_target(hwnd: int, x: int, y: int) -> tuple[int, int, int]:
@@ -386,7 +508,7 @@ def _render_input_target(hwnd: int, x: int, y: int) -> tuple[int, int, int]:
     def collect(child, _):
         name = ctypes.create_unicode_buffer(256)
         user32.GetClassNameW(child, name, len(name))
-        if name.value == "Chrome_RenderWidgetHostHWND":
+        if name.value == _RENDER_CHILD_CLASS:
             children.append(int(child))
         return True
 

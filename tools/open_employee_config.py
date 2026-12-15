@@ -4,13 +4,13 @@ import time
 
 try:
     from .configure_field_employee import (
-        Win32Controller, MaaWin32ScreencapMethodEnum, MaaWin32InputMethodEnum,
+        Win32Controller,
         find_window, screenshot,
     )
     from .order_template_click import template_hit, click_template_node
 except ImportError:
     from configure_field_employee import (
-        Win32Controller, MaaWin32ScreencapMethodEnum, MaaWin32InputMethodEnum,
+        Win32Controller,
         find_window, screenshot,
     )
     from order_template_click import template_hit, click_template_node
@@ -41,10 +41,7 @@ def open_employee_config(controller):
 
 
 def main():
-    controller = Win32Controller(hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage)
+    controller = Win32Controller(hWnd=find_window())
     try:
         controller.set_screenshot_target_short_side(720)
         if not controller.post_connection().wait().succeeded:

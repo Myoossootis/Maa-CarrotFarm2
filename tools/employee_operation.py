@@ -25,12 +25,17 @@ TERMINAL_STATUSES = frozenset({'collected', 'superseded_plan_cleared'})
 
 def owner(slot, data):
     decoded.validate(data)
-    decoded.require_normal_package(data)
+    # Employee identity is also used by Lion without touching normal orders.
+    if data.get('packageVersion') not in decoded.VERIFIED_LION_PACKAGES:
+        decoded.require_normal_package(data)
     entry = decoded.plan(slot, data)
     if any(type(worker.get(key)) is not int or worker[key] <= 0
            for worker in entry['employees'] for key in ('uid', 'itemId', 'level')):
         raise decoded.DecodeError('Employee identity/level is incomplete')
-    return {key: entry[key] for key in ('buildingUid', 'buildingItemId', 'employees')}
+    # Computed capacity is not an identity field. Preserve compatibility with
+    # receipts created before the local bag skill was exposed.
+    return dict(buildingUid=entry['buildingUid'], buildingItemId=entry['buildingItemId'],
+                employees=[{k:v for k,v in worker.items() if k != 'bagLimit'} for worker in entry['employees']])
 
 
 def unfinished_active(root=None):

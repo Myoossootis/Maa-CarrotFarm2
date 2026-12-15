@@ -68,10 +68,10 @@ test('order capacity uses linked tokens, sums records and keeps zero separate fr
   assert.deepEqual(orderCapacityOf({records:[]},config).entries,[]);
 });
 
-test('packages 99 and 100 reuse the capacity contract; unverified packages do not pretend zero',()=>{
+test('packages 99, 100 and 108 reuse the capacity contract; unverified packages do not pretend zero',()=>{
   const {VERIFIED_CAPACITY_PACKAGES}=require('./read_only_game_state.cjs');
-  assert.deepEqual([...VERIFIED_CAPACITY_PACKAGES].sort(),['100','90','99']);
-  for(const version of ['99','100']){
+  assert.deepEqual([...VERIFIED_CAPACITY_PACKAGES].sort(),['100','108','90','99']);
+  for(const version of ['99','100','108']){
     const config=capacityConfig();
     config.version=version;
     const filled=orderCapacityOf({records:[{itemId:103,count:2},{itemId:104,count:6}]},config);
@@ -333,6 +333,12 @@ test('upgrade fee is separate from forward reward; regular harvest and quit cloc
   let ctx=familyContextOf({records:rows},config);
   assert.equal(ctx.quitStartedUnix,0);
   assert.deepEqual(ctx.rules.refreshTiers,[{boxId:71191,cost:2},{boxId:71192,cost:20}]);
+  config.version='108';
+  assert.deepEqual(familyContextOf({records:rows},config).rules,ctx.rules);
+  assert.equal(familyFromRecords(records,[],config,100).tasks[0].upgradeCost.count,136);
+  config.version='109';
+  assert.equal(familyFromRecords(records,[],config,100).tasks[0].upgradeCost,null);
+  config.version='100';
   rows[0].extra.cd='bad';
   assert.equal(familyContextOf({records:rows},config).quitStartedUnix,null);
 });
@@ -367,7 +373,12 @@ test('harvest executor counter contract requires fixed 5740 child reward, not be
   const bell={item_id:3638,item_num_min:82,item_num_max:82,drop_type:1,drop_rate:10000,sub_box_ids:'72100'};
   const counter={item_id:5740,item_num_min:1,item_num_max:1,drop_type:1,drop_rate:10000,sub_box_ids:null};
   config.dropBoxes=new Map([[73194,[bell]],[72100,[counter]]]);
-  assert.deepEqual(familyFromRecords(records,[],config,100).tasks[0].completionCounter,{itemId:5740,count:1,carrierItemId:2739});
+  const expected={itemId:5740,count:1,carrierItemId:2739};
+  assert.deepEqual(familyFromRecords(records,[],config,100).tasks[0].completionCounter,expected);
+  config.version='108';
+  assert.equal(familyFromRecords(records,[],config,100).tasks[0].completionCounter,null);
+  config.items.set(5740,{item_type:25,params:'real_item_id,2739;hide,1'});
+  assert.deepEqual(familyFromRecords(records,[],config,100).tasks[0].completionCounter,expected);
   counter.item_num_max=2;
   assert.equal(familyFromRecords(records,[],config,100).tasks[0].completionCounter,null);
 });
@@ -385,7 +396,8 @@ test('occupied status is independent from availability of progress and deadline'
 
 test('incomplete boards are rejected and conflicting slots are quarantined',()=>{
   const {config,records}=fixture();
-  assert.throws(()=>familyFromRecords(records.slice(1),[],config,100),/89\/90/);
+  assert.throws(()=>familyFromRecords(records.slice(1),[],config,100),
+    e=>e.code==='FAMILY_NOT_LOADED' && /89\/90/.test(e.message));
   const board=familyFromRecords([...records,{...records[0],extra:records[0].extra.replace('lock,55','lock,0')}],[],config,100);
   assert.equal(board.complete,false);
   assert.deepEqual(board.unknownSlots,[1]);
@@ -406,6 +418,9 @@ test('contribution row identity remains ambiguous for any retained matching memb
   assert.equal(familyPeriodOf(rows,bag,100).identityTripleUnique,true);
   const tied=[...rows,{uid:15,itemId:3972,extra:'r_id,9;r_c,2;exp,164'}];
   assert.equal(familyPeriodOf(tied,bag,100).identityTripleUnique,false);
+  assert.equal(familyPeriodOf(rows,bag,100).scorePairUnique,true);
+  assert.equal(familyPeriodOf(tied,bag,100).scorePairUnique,false);
+  assert.equal(familyPeriodOf(rows.filter(r=>r.uid!==14),bag,100).scorePairUnique,false);
   assert.equal(familyPeriodOf(rows.filter(r=>r.uid!==14),bag,100).identityTripleUnique,false);
   const wrongLevel=[bag[0],[2,3628,1,'plrd,1:7@2:49;r_id,8']];
   assert.equal(familyPeriodOf(rows,wrongLevel,100).identityTripleUnique,false);
@@ -459,4 +474,20 @@ test('menu eligibility mirrors level gates and NORMAL_EASY exception',()=>{
   order[3]=order[3].replace('0_0_12','3_0_12');
   assert.equal(ordersOf([order,menu],config,inventory)[0].menuEligibility.levelSufficient,true);
   assert.equal(ordersOf([order],config,inventory)[0].menuEligibility.unlocked,false);
+});
+
+test('108 employee bag uses only the equipped skill and verified base',()=>{
+  const staff={type:3,dispatch_bag_limit:20};
+  const skill={type:3,item_id:79,level:1,params:'skill_id,14;value,30'};
+  const config={version:'108',name:id=>String(id),items:new Map(),
+      staffById:new Map([[2009,staff]]),bagSkills:new Map([[1,skill]])};
+  const read=skills=>employeesOf([[1,12,1,'equip_ids,2'],[2,2009,1,'lv,37;skills,'+skills]],{},config)
+      .plans[0].employees[0].bagLimit;
+  assert.equal(read('2169_1#78_2#79_1'),50);
+  for(const value of ['79_0','79_2','78_2','79_1#79_1','79_1x','']) assert.equal(read(value),undefined);
+  skill.params='skill_id,14;value,99';
+  assert.equal(read('79_1'),undefined);
+  skill.params='skill_id,14;value,30';
+  config.version='109';
+  assert.equal(read('79_1'),undefined);
 });

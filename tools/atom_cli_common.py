@@ -57,26 +57,17 @@ def connect_controller():
     """Connect Win32 FramePool controller for standalone atom CLIs."""
     try:
         from configure_field_employee import (
-            MaaWin32InputMethodEnum,
-            MaaWin32ScreencapMethodEnum,
             Win32Controller,
             find_window,
         )
     except ImportError:
         from .configure_field_employee import (
-            MaaWin32InputMethodEnum,
-            MaaWin32ScreencapMethodEnum,
             Win32Controller,
             find_window,
         )
 
     install_safe_inputs()
-    controller = Win32Controller(
-        hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage,
-    )
+    controller = Win32Controller(hWnd=find_window())
     controller.set_screenshot_target_short_side(720)
     if not controller.post_connection().wait().succeeded:
         raise RuntimeError('Maa connection failed')

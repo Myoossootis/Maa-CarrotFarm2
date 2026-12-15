@@ -35,7 +35,7 @@ class TaskDispatchTests(unittest.TestCase):
                         patch.object(sys, 'argv', ['runner', '--request', str(request_file)]), \
                         patch.object(runner, 'workflow_lock', return_value=nullcontext()), \
                         patch.object(runner, '_check_stop'), \
-                        patch('tools.game_launcher.ensure_open'), \
+                        patch('tools.game_launcher.require_open'), \
                         patch.object(decoded, 'snapshot', return_value={'packageVersion': package}), \
                         patch.object(decoded, 'validate'), patch.object(runner, 'execute') as execute, patch('builtins.print'):
                     self.assertEqual(runner.main(), 2)
@@ -45,6 +45,8 @@ class TaskDispatchTests(unittest.TestCase):
     def test_all_thirteen_templates_dispatch_to_original_workers_with_correct_mode(self):
         expected = {
             'RunLionLoop': ('run_lion_loop.py', True),
+            'RunFarmReset': ('run_farm_reset.py', True),
+            'RunLionRestaurant': ('run_lion_restaurant.py', True),
             'RunLionAcquisition': ('run_lion_acquisition.py', True),
             'RunOwnLionUP': ('run_lion_task.py', True),
             'RunDailyBatchOrders': ('run_daily_orders.py', True),

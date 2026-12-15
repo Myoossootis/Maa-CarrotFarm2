@@ -45,10 +45,15 @@ class RepeatCheckboxStateTests(unittest.TestCase):
 
     def test_real_unchecked_capture_is_false(self):
         path = config.ROOT / ".tmp/single_order_check/after_toggle.png"
-        if not path.is_file():
-            self.skipTest("missing after_toggle capture")
-        frame = cv2.imread(str(path))
-        self.assertIs(config.repeat_checkbox_state(self._tasker_with_ocr(True), frame), False)
+        # The repository already includes a sanitized unchecked employee editor.
+        # Always verify it without OCR, even on a clean checkout.
+        saved = cv2.imread(str(config.ROOT / "tests/fixtures/employee_pages/work_plan.png"))
+        self.assertIsNotNone(saved)
+        with patch.object(config.decoded, "enabled", return_value=True):
+            self.assertIs(config.repeat_checkbox_state(None, saved), False)
+        if path.is_file():
+            frame = cv2.imread(str(path))
+            self.assertIs(config.repeat_checkbox_state(self._tasker_with_ocr(True), frame), False)
 
     def test_real_checked_capture_is_true(self):
         path = config.ROOT / ".tmp/employee_capture/plan.png"

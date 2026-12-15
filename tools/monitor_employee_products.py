@@ -15,8 +15,10 @@ import os
 import time
 from pathlib import Path
 
-from maa.controller import Win32Controller
-from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+if __package__:
+    from .game_controller import Win32Controller
+else:
+    from game_controller import Win32Controller
 from maa.resource import Resource
 from maa.tasker import Tasker
 
@@ -169,12 +171,7 @@ def _close_employee_menu_with_retry(controller) -> None:
 
 
 def _collect_monitored_plans(plans: dict[str, int], poll_seconds: int, timeout_seconds: int, expected_items: dict | None = None, operation=None) -> dict:
-    controller = Win32Controller(
-        hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage,
-    )
+    controller = Win32Controller(hWnd=find_window())
     controller.set_screenshot_target_short_side(720)
     install_foreground_safe_inputs()
     resource = Resource()

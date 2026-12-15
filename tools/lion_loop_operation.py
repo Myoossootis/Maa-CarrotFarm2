@@ -28,6 +28,59 @@ def active(root=ROOT):
     return record
 
 
+def summary(root=ROOT):
+    """Read the last audited checkpoints for the HUD. Never authorize input here."""
+    try:
+        record = active(root)
+        if not record:
+            return '暂无狮王循环记录'
+        period_state = record['observedPeriod']
+        spent, refreshes = totals(record)
+        rows = [f"上次核验  第{record['identity']['season']}期  {period_state['completed']}/26"
+                f"    本轮已完成 {len(record['completed'])}    礼券 {spent}    刷新 {refreshes} 次"]
+        wait = record.get('wait')
+        if record['current'] is not None:
+            entry = record['rounds'][record['current']-1]
+            if entry['status'] == 'executing':
+                task = execution_record(record, entry)
+                binding = task['binding']
+                rows.append(f"槽位 {binding['slot']}  {binding['productName']}  目标 {binding['target']}")
+                actions = task.get('ranchActions') or []
+                if actions and actions[-1]['status'] == 'confirmed':
+                    state = actions[-1]['after']
+                    rows.append(f"上次操作后  进度 {state['current']}/{binding['target']}    普通饲料 {state['feed']}")
+                orders = task.get('orderActions') or []
+                if binding.get('kind')=='party_takeout':
+                    pending = task.get('delivery')
+                    delivered = task.get('delivered') or []
+                    if delivered:
+                        rows.append(f"订单进度 {delivered[-1]['progress']}/{binding['target']}，本轮已核对 {len(delivered)} 单")
+                    if pending:
+                        name = '聚会' if pending['category']=='party' else '外卖'
+                        rows.append(f"{name} {pending['slot']} 号已交单，等待配送和领奖")
+                if (any(a['status'] == 'intent' for a in actions+orders)
+                        or task['status'] in ('reward_intent', 'reward_unconfirmed')):
+                    rows.append('有未确认操作，恢复时先核对回执，不重复执行')
+                wait = wait or task.get('wait')
+            else:
+                if record.get('status') == 'waiting' and not wait and record.get('waitMessage'):
+                    rows.append(record['waitMessage'])
+                elif not wait:
+                    rows.append('正在选取或核对任务')
+        if record['status'] in ('blocked', 'stopped'):
+            rows.append('已停止  ' + (record.get('error') or '保留断点，可从连续循环恢复'))
+        elif wait:
+            wake = wait['wakeUnix']
+            when = time.strftime('%m-%d %H:%M:%S', time.localtime(wake))
+            label = '计划检查' if time.time() < wake else '已到检查时间，请核对运行日志'
+            rows.append(f"{wait['reason']} {wait['detail']}    {label} {when}")
+        elif record['current'] is None:
+            rows.append('当前没有在途轮次')
+        return '\n'.join(rows)
+    except (decoded.DecodeError, OSError, ValueError, IndexError, KeyError, TypeError, AttributeError):
+        return '循环回执暂时无法核对，请查看运行日志'
+
+
 def guard_independent():
     record = active()
     if record and record.get('current') is not None:
@@ -63,7 +116,7 @@ def validate(record, data):
 def counter_identity(data):
     decoded.validate(data)
     ctx=data.get('familyContext') or {}
-    if data.get('packageVersion')!='100' or any(type(ctx.get(k)) is not int or ctx[k]<=0 for k in ('selfUid','familyUid','season')):
+    if data.get('packageVersion') not in decoded.VERIFIED_LION_PACKAGES or any(type(ctx.get(k)) is not int or ctx[k]<=0 for k in ('selfUid','familyUid','season')):
         raise decoded.DecodeError('本人计数的客户端／身份／期数未确认')
     return {**{k:ctx[k] for k in ('selfUid','familyUid','season')},'packageVersion':data['packageVersion']}
 
@@ -97,16 +150,61 @@ def begin(data, options, root=ROOT):
     return record
 
 
-def check_options(record,options):
-    previous=record['options']
-    if (set(previous)!=set(options) or previous['tiers']!=options['tiers']
-            or any(options[k]<previous[k] for k in ('budget','max_refreshes','max_tasks'))):
-        raise decoded.DecodeError('恢复可提高原任务／礼券／刷新总上限；不能换档位、降低上限或重置已用量')
+def check_options(record, options):
+    """Validate at preflight and again before adopting new limits in begin()."""
+    previous = record['options']
+    if set(previous) != set(options) or options.get('tiers') not in ([2], [20], [2, 20]):
+        raise decoded.DecodeError('狮王循环配置不完整或刷新档位无效')
+    limits = ('budget', 'max_refreshes', 'max_tasks')
+    if record['current'] is not None:
+        if previous['tiers'] != options['tiers']:
+            tiers = '、'.join(str(n) for n in previous['tiers'])
+            raise decoded.DecodeError(f"第{record['current']}轮仍在途，请先用原刷新档位（{tiers}礼券）恢复，结算后可换档")
+        if (options['max_tasks'] < previous['max_tasks'] and options['max_tasks'] >= record['current']
+                and all(options[k] >= previous[k] for k in ('budget', 'max_refreshes'))):
+            # Lowering the run length after a verified external release must
+            # not change the voucher tier, outstanding payments or counters.
+            entry = record['rounds'][record['current'] - 1]
+            if entry.get('acquisitionId') and entry['status'] == 'acquiring':
+                selected = acquisition_record(record, entry)
+                actions = selected['actions']
+                if (selected.get('managedSlotUid') is None and selected['status'] in ('waiting', 'searching')
+                        and actions and actions[-1].get('action') == 'manual_quit'
+                        and all(a['status'] == 'confirmed' for a in actions)):
+                    totals(record)
+                    return
+        if any(options[k] < previous[k] for k in limits):
+            raise decoded.DecodeError(f"在途任务不能降低上限，请保留至少{previous['budget']}礼券、"
+                                      f"{previous['max_refreshes']}次刷新、{previous['max_tasks']}个任务")
+        return
+
+    # Keep the season's ledger and all previous receipts. Only future rounds
+    # inherit a new tier, even when the last run stopped at its task cap.
+    if (len(record['completed']) != len(record['rounds'])
+            or any(r['status'] != 'counted' or not r.get('acquisitionId') for r in record['rounds'])):
+        raise decoded.DecodeError('有未结算的狮王轮次，保留原记录，不更改配置')
+    charged, refreshes = totals(record, budget_only=True)
+    completed = len(record['completed'])
+    if (options['budget'] < charged or options['max_refreshes'] < refreshes
+            or options['max_tasks'] < completed):
+        raise decoded.DecodeError(f'累计已用预算{charged}礼券、刷新{refreshes}次、完成{completed}个任务，请勿把上限设得更低')
+
+
+def counter_values(value):
+    return {k:value[k] for k in ('season','selfUid','completed','points')}
 
 
 def require_ui_counter(data):
-    value=period(data)
-    if data.get('lionCounterUi')!={k:value[k] for k in ('season','selfUid','completed','points')}:
+    """Accept two independent local reads or a verified legacy screen receipt."""
+    value = period(data)
+    proof = data.get('lionCounterLocal') or {}
+    times = proof.get('readAt')
+    if (isinstance(times,list) and len(times)==2 and all(isinstance(t,str) and t for t in times)
+            and times[0]<times[1] and times[1]==data.get('capturedAt')
+            and proof.get('identity')==counter_identity(data)
+            and proof.get('endsUnix')==value['endsUnix'] and proof.get('value')==counter_values(value)):
+        return
+    if data.get('lionCounterUi')!=counter_values(value):
         raise decoded.DecodeError('缺少本人当前贡献行的次数／积分核对，不能按旧计数启动或推进')
 
 
@@ -140,8 +238,8 @@ def acquisition_record(record, entry):
     return result
 
 
-def totals(record):
-    spent = refreshes = 0
+def totals(record, *, budget_only=False):
+    spent = refreshes = charged = 0
     for entry in record['rounds']:
         if entry.get('acquisitionId'):
             saved = acquisition_record(record, entry)
@@ -151,15 +249,16 @@ def totals(record):
             confirmed=[a for a in saved['actions'] if a.get('status')=='confirmed']
             pending=[a for a in saved['actions'] if a.get('status')=='intent']
             if (any(a.get('status') not in ('confirmed','intent') or type(a.get('cost')) is not int or a['cost']<0 for a in saved['actions'])
-                    or len(pending)>1 or pending and saved['actions'][-1] is not pending[0]
+                    or len(pending)>1 or pending and (entry['status']=='counted' or saved['actions'][-1] is not pending[0])
                     or sum(a['cost'] for a in confirmed)!=saved['spent']
                     or sum(a.get('action')=='refresh' for a in confirmed)!=saved['refreshes']):
                 raise decoded.DecodeError('循环费用与逐次确认记录不一致，不能重置或继续支出')
+            charged += acquisition.budget_used(saved)
             spent += saved['spent']
             refreshes += saved['refreshes']
-    if spent > record['options']['budget'] or refreshes > record['options']['max_refreshes']:
+    if charged > record['options']['budget'] or refreshes > record['options']['max_refreshes']:
         raise decoded.DecodeError('循环费用或刷新次数超出已授权总限额，不继续输入')
-    return spent, refreshes
+    return (charged if budget_only else spent), refreshes
 
 
 def new_round(record, data):
@@ -177,9 +276,14 @@ def new_round(record, data):
             if not valid_id(pointer.get('id')):
                 raise decoded.DecodeError('历史选取指针损坏')
             previous = read(acquisition.ROOT/pointer['id']/'acquisition.json')
-            if (not previous or previous.get('folder') != str(acquisition.ROOT/pointer['id'])
-                    or previous.get('identity') != record['identity']):
-                raise decoded.DecodeError('历史选取记录与当前身份不符')
+            if (not previous or previous.get('id') != pointer['id']
+                    or previous.get('folder') != str(acquisition.ROOT/pointer['id'])):
+                raise decoded.DecodeError('历史选取记录路径或编号不符')
+            if previous.get('identity') != record['identity']:
+                if not acquisition.expired_selection(previous, record['identity'], data):
+                    raise decoded.DecodeError('历史选取记录与当前身份不符或尚未对账')
+                entry['expiredAcquisitionId'] = pointer['id']
+        if pointer and 'expiredAcquisitionId' not in entry:
             own = [t for t in data['family'].get('tasks',[]) if acquisition.owned(t,data['familyContext'])]
             pending = previous['actions'] and previous['actions'][-1]['status']=='intent'
             selected = previous.get('readyTask')
@@ -207,8 +311,8 @@ def prepare_acquisition(record, entry, data):
     if entry.get('acquisitionId'):
         result=acquisition_record(record,entry)
         if result['status']!='ready':
-            spent,refreshes=totals(record)
-            options=dict(tiers=record['options']['tiers'],budget=record['options']['budget']-spent+result['spent'],
+            spent,refreshes=totals(record, budget_only=True)
+            options=dict(tiers=record['options']['tiers'],budget=record['options']['budget']-spent+acquisition.budget_used(result),
                 max_refreshes=record['options']['max_refreshes']-refreshes+result['refreshes'])
             if options!=result['options']:
                 if result['actions'] and result['actions'][-1]['status']=='intent':
@@ -216,10 +320,26 @@ def prepare_acquisition(record, entry, data):
                 result.setdefault('limitChanges',[]).append(dict(before=deepcopy(result['options']),after=options))
                 result['options']=options;acquisition.save(result)
         return result
-    spent, refreshes = totals(record)
+    spent, refreshes = totals(record, budget_only=True)
     options=dict(tiers=record['options']['tiers'],budget=record['options']['budget']-spent,
                  max_refreshes=record['options']['max_refreshes']-refreshes)
     result=acquisition.begin(data,options,round_folder(record,entry)/'acquisition')
+    # A regular card manually released by the player stays out of later
+    # rounds while its board identity and task definition are unchanged.
+    released = set()
+    for prior in record['rounds'][:entry['number']-1]:
+        if not prior.get('acquisitionId'):
+            continue
+        previous = acquisition_record(record,prior)
+        released.update((a['slot'],a['slotUid'],a['taskItemId']) for a in previous['actions']
+                        if a['action']=='manual_quit' and a['status']=='confirmed')
+    for row in (data.get('family') or {}).get('tasks',[]):
+        if ((row['slot'],row.get('uid'),row.get('taskItemId')) in released
+                and (row.get('requirement') or {}).get('kind')=='regular_harvest'
+                and row['slot'] not in result['skipped']):
+            result['skipped'].append(row['slot'])
+    if released:
+        acquisition.save(result)
     entry['acquisitionId']=result['id'];save(record)
     return result
 
@@ -277,6 +397,12 @@ def count_completed(record, entry, receipt, data):
     prior=entry['beforePeriod']
     if after['completed']!=prior['completed']+1 or after['points']!=prior['points']+binding['bellReward']:
         raise decoded.DecodeError('领奖后的本期次数／积分未恰好增加，不接下一任务')
+    if binding.get('kind')=='party_takeout':
+        from tools import lion_orders
+        if not receipt.get('ordersReturned') or lion_orders.has_pending(receipt):
+            raise decoded.DecodeError('餐厅仍有未核清的配送或领奖，保留当前轮次')
+    if any(a['status'] == 'intent' for a in receipt.get('ranchActions', [])):
+        raise decoded.DecodeError('牧场或磨坊尚有未确认操作，不能接下一任务')
     if unfinished_active(Path(receipt['folder'])/'production') is not None:
         raise decoded.DecodeError('上一任务仍有未决生产，保留并停止跨任务推进')
     record['completed'].append(dict(personalUid=binding['personalUid'],taskItemId=binding['taskItemId'],

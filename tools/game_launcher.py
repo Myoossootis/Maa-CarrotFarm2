@@ -18,10 +18,13 @@ def game_windows():
 
     @callback_type
     def visit(hwnd, _):
-        title, kind = ctypes.create_unicode_buffer(256), ctypes.create_unicode_buffer(256)
-        api.GetWindowTextW(ctypes.c_void_p(hwnd), title, len(title))
+        kind = ctypes.create_unicode_buffer(256)
         api.GetClassNameW(ctypes.c_void_p(hwnd), kind, len(kind))
-        if title.value == '萝卜家园2' and kind.value == 'Chrome_WidgetWin_0':
+        if kind.value != 'Chrome_WidgetWin_0':
+            return True
+        title = ctypes.create_unicode_buffer(256)
+        api.GetWindowTextW(ctypes.c_void_p(hwnd), title, len(title))
+        if title.value == '萝卜家园2':
             found.append(dict(hwnd=int(hwnd), visible=bool(api.IsWindowVisible(ctypes.c_void_p(hwnd))),
                               minimized=bool(api.IsIconic(ctypes.c_void_p(hwnd)))))
         return True
@@ -39,6 +42,14 @@ def checked_window(windows):
     if not window['visible'] or window['minimized']:
         raise RuntimeError('游戏窗口隐藏或最小化，请恢复窗口后重试')
     return window['hwnd']
+
+
+def require_open():
+    """Probe the existing game only. Never launch or restore it from a worker."""
+    handle = checked_window(game_windows())
+    if not handle:
+        raise RuntimeError('未找到游戏窗口，请先在电脑版微信打开《萝卜家园2》。')
+    return handle
 
 
 def request_open():

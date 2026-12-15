@@ -3,6 +3,8 @@ import type { FullConfig } from '@nekosu/maa-tools'
 const config: FullConfig = {
   cwd: import.meta.dirname,
   maaVersion: '5.13.1',
+  // Keep Maa log retention away from project assets and runtime receipts.
+  maaLogDir: '.tmp/maa-tools-log',
   interfacePath: 'assets/interface.json',
   check: {
     override: {

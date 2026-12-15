@@ -42,7 +42,39 @@ def check_cancelled():
         acknowledgment.unlink(missing_ok=True)
 
 
+_escape_pressed = threading.Event()
+
+
+@contextmanager
+def stop_on_escape():
+    """Latch Esc even while the worker waits for a decoder or OCR response."""
+    if os.name != 'nt':
+        yield
+        return
+    # The CLI also uses this scope without the UI worker's sleep adapter.
+    original_sleep = time.sleep
+    done = threading.Event()
+    user32 = ctypes.WinDLL('user32')
+    def watch():
+        while not done.is_set():
+            if user32.GetAsyncKeyState(0x1B) & 0x8000:
+                _escape_pressed.set()
+                return
+            done.wait(.03)
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        time.sleep = interruptible_sleep
+        yield
+    finally:
+        time.sleep = original_sleep
+        done.set()
+        thread.join()
+
+
 def _check_stop():
+    if _escape_pressed.is_set():
+        raise TaskCancelled("Esc 已停止本次后台输入")
     for name in (RUN_CANCEL_ENV, CANCEL_ENV):
         filename = os.environ.get(name)
         if filename and Path(filename).exists():

@@ -8,15 +8,19 @@ Maa OCR and are reported as actual/required.
 
 from __future__ import annotations
 
-import ctypes
 import json
 from pathlib import Path
 import re
 import time
 
 import cv2
-from maa.controller import Win32Controller
-from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+
+if __package__:
+    from .game_controller import Win32Controller
+    from .game_launcher import require_open as find_window
+else:
+    from game_controller import Win32Controller
+    from game_launcher import require_open as find_window
 from maa.pipeline import JOCR, JRecognitionType
 from maa.resource import Resource
 from maa.tasker import Tasker
@@ -48,27 +52,6 @@ PRODUCT_THRESHOLD = 0.9
 SETTLE_SECONDS = 0.22
 RECOVERY_LIMIT = 8
 RECOVERY_SETTLE_SECONDS = 0.45
-
-
-def find_window() -> int:
-    matches: list[int] = []
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-
-    @callback_type
-    def callback(hwnd, _):
-        title = ctypes.create_unicode_buffer(user32.GetWindowTextLengthW(hwnd) + 1)
-        class_name = ctypes.create_unicode_buffer(256)
-        user32.GetWindowTextW(hwnd, title, len(title))
-        user32.GetClassNameW(hwnd, class_name, len(class_name))
-        if title.value == "萝卜家园2" and class_name.value == "Chrome_WidgetWin_0":
-            matches.append(int(hwnd))
-        return True
-
-    user32.EnumWindows(callback, 0)
-    if len(matches) != 1:
-        raise RuntimeError(f"expected one game window, found {len(matches)}")
-    return matches[0]
 
 
 try:
@@ -474,12 +457,7 @@ def format_output(output: dict) -> str:
 def main() -> int:
     started = time.perf_counter()
     products = load_products()
-    controller = Win32Controller(
-        hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage,
-    )
+    controller = Win32Controller(hWnd=find_window())
     resource = Resource()
     tasker = Tasker()
     try:

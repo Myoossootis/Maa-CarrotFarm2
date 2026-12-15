@@ -1,6 +1,8 @@
 {
-    "RunLionLoop": {"action": "Custom", "custom_action": "RunLionLoop", "custom_action_param": {"max_tasks": 26, "max_refreshes": 20, "budget": 600, "poll_seconds": 60}, "attach": {"lion_refresh_2": false, "lion_refresh_20": true}, "timeout": 86400000},
-    "RunLionAcquisition": {"action": "Custom", "custom_action": "RunLionAcquisition", "custom_action_param": {"max_refreshes": 20, "budget": 600}, "attach": {"lion_refresh_2": false, "lion_refresh_20": true}, "timeout": 86400000},
+    "RunFarmReset": {"action": "Custom", "custom_action": "RunFarmReset", "timeout": 1800000},
+    "RunLionRestaurant": {"action": "Custom", "custom_action": "RunLionRestaurant", "custom_action_param": {"slot": 3, "task_id": 5428}, "timeout": 300000},
+    "RunLionLoop": {"action": "Custom", "custom_action": "RunLionLoop", "custom_action_param": {"max_tasks": 26, "max_refreshes": 20, "budget": 600, "poll_seconds": 60}, "attach": {"lion_goal": "all", "lion_refresh_2": true, "lion_refresh_20": false}, "timeout": 86400000},
+    "RunLionAcquisition": {"action": "Custom", "custom_action": "RunLionAcquisition", "custom_action_param": {"max_refreshes": 20, "budget": 600}, "attach": {"lion_refresh_2": true, "lion_refresh_20": false}, "timeout": 86400000},
     "RunOwnLionUP": {"action": "Custom", "custom_action": "RunOwnLionUP", "timeout": 86400000},
     "UiProgressLog": {
         "recognition": "DirectHit",

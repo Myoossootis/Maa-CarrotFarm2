@@ -16,8 +16,11 @@ import traceback
 from pathlib import Path
 
 import cv2
-from maa.controller import Win32Controller
-from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+
+if __package__:
+    from .game_controller import Win32Controller
+else:
+    from game_controller import Win32Controller
 from maa.pipeline import JOCR, JRecognitionType
 from maa.resource import Resource
 from maa.tasker import Tasker
@@ -473,12 +476,7 @@ def main() -> int:
         print("dry run: check the feed mill; add --apply to refill/collect when needed")
         return 0
 
-    controller = Win32Controller(
-        hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage,
-    )
+    controller = Win32Controller(hWnd=find_window())
     resource = Resource()
     tasker = Tasker()
     try:

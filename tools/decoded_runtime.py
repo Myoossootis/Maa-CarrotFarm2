@@ -29,18 +29,23 @@ _selection = ContextVar('decoded_order_selection', default=None)
 # getOutputProgress, CROP_IDX, OUTPUT_TYPE, SRATE). Package100 ViewFarmModel
 # and EnumTypes are byte-identical to98, checked locally 2026-11-05; its
 # production timing is enabled separately in read_only_production.cjs.
-# Party/takeout capacity uses the same cfg contract on 90, 99 and 100
+# Party/takeout capacity uses the same cfg contract on 90, 99, 100 and 108
 # (100 checked live 2026-11-05). remaining is the client-effective count
 # already computed in Node: non-expired bag rows plus CD/day_limit ticks when
 # a refresh time is persisted, capped at the output limit. This module does
 # not recompute ticks. Package 98 stays out of capacity until that contract
 # is rechecked for it.
+VERIFIED_LION_PACKAGES = frozenset({'100', '108'})
 VERIFIED_NORMAL_PACKAGES = frozenset({'90', '98', '99', '100'})
-VERIFIED_CAPACITY_PACKAGES = frozenset({'90', '99', '100'})
+VERIFIED_CAPACITY_PACKAGES = frozenset({'90', '99', '100', '108'})
 
 
 class DecodeError(RuntimeError):
     """Stop the workflow; never silently fall back to OCR or stale disk output."""
+
+
+class FamilyNotLoaded(DecodeError):
+    """Shared board not yet in memory. Never treat this as an empty board."""
 
 
 class OrderUnavailable(DecodeError):
@@ -61,6 +66,10 @@ def require_normal_package(data):
     return version
 
 
+class TransientDecodeError(DecodeError):
+    """The read-only transport stopped. A new request may obtain fresh data."""
+
+
 class DecoderSession:
     """One Node process. The key and game config stay in that process.
 
@@ -78,7 +87,7 @@ class DecoderSession:
 
     def request(self, mode, timeout=30):
         if self.proc.poll() is not None:
-            raise DecodeError('解码进程已退出，未使用上一份背包')
+            raise TransientDecodeError('解码进程已退出，未使用上一份背包')
         self.seq += 1
         ident = self.seq
         assert self.proc.stdin is not None and self.proc.stdout is not None
@@ -87,11 +96,14 @@ class DecoderSession:
         line = _read_line(self.proc.stdout, timeout)
         if line is None:
             self.close()
-            raise DecodeError('解码读取超时，未使用上一份背包')
+            raise TransientDecodeError('解码读取超时，未使用上一份背包')
         if not line:
             self.close()
-            raise DecodeError('解码进程没有返回，未使用上一份背包')
+            raise TransientDecodeError('解码进程没有返回，未使用上一份背包')
         payload = json.loads(line)
+        if (mode in ('family', 'all') and payload.get('id') == ident and payload.get('ok') is False
+                and payload.get('code') == 'FAMILY_NOT_LOADED'):
+            raise FamilyNotLoaded('家族看板尚未加载完整，请打开狮王任务页后重新读取')
         if payload.get('id') != ident or payload.get('ok') is not True:
             raise DecodeError('解码读取失败，未退回识图：' + str(payload.get('error') or 'empty report'))
         report = payload.get('report')
@@ -139,6 +151,9 @@ def _request_report(mode='automation'):
             return _session.request(mode)
         except DecodeError:
             raise
+        except (BrokenPipeError, ConnectionError) as error:
+            _close_unlocked()
+            raise TransientDecodeError('解码连接中断') from error
         except (OSError, ValueError) as error:
             _close_unlocked()
             raise DecodeError('解码快照不可用：' + str(error)) from error
@@ -163,13 +178,22 @@ def snapshot():
         raise DecodeError('解码快照不可用：' + str(error)) from error
 
 
-def validate(data):
-    captured = datetime.fromisoformat(data['capturedAt'].replace('Z', '+00:00'))
+def validate_timestamp(stamp):
+    """Check the same age limit when decoding and when consuming a queued read."""
+    if not isinstance(stamp, str):
+        raise DecodeError('Decoded snapshot timestamp missing')
+    captured = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
     if captured.tzinfo is None:
         raise DecodeError('Decoded snapshot timestamp lacks timezone')
     age = (datetime.now(timezone.utc) - captured).total_seconds()
-    if not -2 <= age <= 10:
-        raise DecodeError(f'Decoded snapshot is stale: {age:.1f}s')
+    if age > 10:
+        raise TransientDecodeError(f'Decoded snapshot is stale: {age:.1f}s')
+    if age < -2:
+        raise DecodeError(f'Decoded snapshot is stale: {age:.1f}s (future)')
+
+
+def validate(data):
+    validate_timestamp(data['capturedAt'])
     adapt_snapshot(data, dict(normal=1, party=1, takeout=1))
 
 
@@ -279,6 +303,17 @@ def plan(slot_id, data=None):
     if entry is None or not entry['employees'] or any(x.get('available') is False for x in entry['employees']):
         raise DecodeError('Missing employee plan or worker: ' + slot_id)
     return entry
+
+
+def employee_wave_limit(slot_id, data, configured):
+    """Use only the 108 worker's base and equipped bag skill, bounded by known UI support."""
+    validate(data)
+    workers = plan(slot_id, data)['employees']
+    if (data.get('packageVersion') != '108' or len(workers) != 1
+            or type(configured) is not int or not 1 <= configured <= 1000
+            or type(workers[0].get('bagLimit')) is not int or not 1 <= workers[0]['bagLimit'] <= 76):
+        raise DecodeError('员工背包基础容量或技能不可用，保留原计划')
+    return min(configured, workers[0]['bagLimit'])
 
 
 def plan_items(slot_id, data=None):

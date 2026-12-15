@@ -66,6 +66,13 @@ class AcquisitionTests(unittest.TestCase):
     def begin(self, data):
         return policy.begin(data, self.options, self.root)
 
+    def test_single_target_never_takes_unrelated_task_to_refresh(self):
+        data = snapshot(regular(90))
+        for goal in ('beef', 'restaurant'):
+            with self.subTest(goal=goal):
+                self.assertEqual(policy.choose(data, supported_only=True, goal=goal), ('no_candidate', None))
+        self.assertEqual(policy.choose(data, supported_only=True), ('garbage', regular(90)))
+
     def test_upgrade_uses_resulting_reward_not_the_fee_or_current_bells(self):
         data = snapshot(up(base=True));ctx=data['familyContext']
         task=data['family']['tasks'][65]
@@ -73,6 +80,23 @@ class AcquisitionTests(unittest.TestCase):
         task['upgrade']['bellReward']['count'] = 70
         task['upgradeCost']['count'] = 136
         self.assertFalse(policy.suitability(task, ctx)[0])
+
+    def test_star_slots_and_non_executable_up_are_never_accepted_for_refresh(self):
+        for task in [regular(kind='star_orders'), up(staff=999),
+                     dict(regular(), canUpgrade=True, upgrade=regular(kind='star_orders'))]:
+            self.assertEqual(policy.choose(snapshot(task), supported_only=True), ('no_candidate', None))
+
+    def test_upgrade_preserves_full_refresh_budget_and_requires_vouchers(self):
+        data = snapshot(up(base=True))
+        record = self.begin(data)
+        record['options']['budget'] = 20
+        policy.cost_allowed(record, 80, data, upgrade=True)
+        record.update(spent=80, actions=[dict(action='upgrade', status='confirmed', cost=80)])
+        self.assertEqual(policy.refresh_tier(record, data), 20)
+        with self.assertRaises(decoded.DecodeError):
+            policy.cost_allowed(record, 7000, data, upgrade=True)
+        with self.assertRaises(decoded.DecodeError):
+            policy.cost_allowed(record, 40, data)
 
     def test_no_star_order_or_missing_employee_even_with_102_bells(self):
         for task in (dict(up(), requirement=dict(kind='star_orders', stars=32)), up(staff=999), up(bells=79)):
@@ -88,6 +112,85 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(policy.choose(own)[0], 'own')
         own['family']['tasks'][0] = up(1)
         self.assertEqual(policy.choose(own)[1]['slot'], 66)
+
+    def test_own_upgrade_beats_lower_slot_or_upgradeable_candidate_and_never_beats_own_task(self):
+        data = snapshot(regular(90))
+        data['familyContext']['staff'][0]['posts'] = [dict(buildingItemId=17)]
+        tasks = data['family']['tasks']
+        tasks[0] = up(1)
+        tasks[1] = up(2, base=True)
+        tasks[24] = dict(up(25), upgrader=dict(uid=7))
+        tasks[70] = dict(up(71), upgrader=dict(uid=7))
+        self.assertEqual(policy.choose(data, supported_only=True)[1]['slot'], 25)
+        tasks[24]['requirement']['staffItemId'] = 999
+        self.assertEqual(policy.choose(data, supported_only=True)[1]['slot'], 71)
+        tasks[70]['upgrader'] = dict(uid=9)
+        self.assertEqual(policy.choose(data, supported_only=True), ('reserved_wait', None))
+        active = accept(data, tasks[0])
+        self.assertEqual(policy.choose(active, supported_only=True)[0], 'own')
+
+    def test_action_receipt_omits_unrelated_inventory_and_retains_recovery_inputs(self):
+        state=accept(snapshot(regular()))
+        state['inventory']['records'].append(dict(uid=10,itemId=2345,count=1000,extra=dict(label='other')))
+        evidence=policy.action_evidence(state,1066)
+        self.assertTrue(evidence['evidenceOnly'])
+        self.assertNotIn('family',evidence)
+        self.assertNotIn('staff',evidence['familyContext'])
+        self.assertEqual(decoded.item_count(2345,evidence),0)
+        self.assertEqual(policy.personal(regular(),evidence)['uid'],500)
+        for item in (2,3956,4030):
+            self.assertEqual(decoded.item_count(item,evidence),decoded.item_count(item,state))
+
+    def test_manual_quit_releases_only_confirmed_regular_selection(self):
+        data = snapshot(regular(90))
+        data['familyContext']['personalTasks'] = []
+        source = data['family']['tasks'][89]
+        record = self.begin(data)
+        policy.intent(record, 'accept', source, data)
+        accepted = accept(data, source)
+        accepted['familyContext']['personalTasks'] = [dict(uid=500, slotUid=1090, taskItemId=3643, status=1)]
+        self.assertTrue(policy.confirm(record, accepted))
+        released = deepcopy(data)
+        released['familyContext']['quitStartedUnix'] = int(datetime.now(timezone.utc).timestamp())
+        self.assertFalse(policy.reconcile_released(record, data))
+        for issue in ('currency', 'quota', 'old_personal', 'slot', 'intent', 'ready', 'no_personal_list'):
+            test = deepcopy(released)
+            copy = deepcopy(record)
+            if issue == 'currency': test['inventory']['records'][1]['count'] -= 2
+            if issue == 'quota': test['inventory']['records'][0]['count'] -= 1
+            if issue == 'old_personal': test['inventory']['records'].append(accepted['inventory']['records'][-1])
+            if issue == 'slot': test['family']['tasks'][89]['uid'] += 1
+            if issue == 'intent': copy['actions'][-1]['status'] = 'intent'
+            if issue == 'ready': copy['status'] = 'ready'
+            if issue == 'no_personal_list': del test['familyContext']['personalTasks']
+            with self.subTest(issue=issue):
+                self.assertFalse(policy.reconcile_released(copy, test))
+                self.assertEqual(copy['managedSlotUid'], 1090)
+        self.assertTrue(policy.reconcile_released(record, released))
+        self.assertFalse(policy.reconcile_released(record, released))
+        saved = read(Path(record['folder']) / 'acquisition.json')
+        self.assertIsNone(saved['managedSlotUid'])
+        self.assertEqual(saved['skipped'], [90])
+        self.assertEqual([a['action'] for a in saved['actions']], ['accept', 'manual_quit'])
+        self.assertEqual((saved['spent'], saved['refreshes']), (0, 0))
+
+    def test_new_self_upgrade_stops_before_refresh_payment(self):
+        data = snapshot(regular(90))
+        task = data['family']['tasks'][89]
+        record = self.begin(data)
+        policy.intent(record, 'accept', task, data)
+        current = accept(data, task)
+        self.assertTrue(policy.confirm(record, current))
+        ui = Mock()
+        def new_candidate(_):
+            current['family']['tasks'][24] = dict(up(25), upgrader=dict(uid=7))
+            return True
+        ui.open_refresh.side_effect = new_candidate
+        with self.assertRaisesRegex(decoded.DecodeError, '不支付'):
+            runner.run(record, ui, read=lambda:deepcopy(current))
+        ui.refresh.assert_not_called()
+        ui.quit_task.assert_not_called()
+        self.assertEqual(len(record['actions']), 1)
 
     def test_prefers_qualified_rare_before_garbage_or_an_unknown_condition(self):
         data = snapshot(regular())

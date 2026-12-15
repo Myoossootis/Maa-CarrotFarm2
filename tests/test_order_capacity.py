@@ -42,13 +42,13 @@ class CapacityTests(unittest.TestCase):
     def test_packages_99_and_100_share_capacity_without_claiming_100_production(self):
         self.assertEqual(decoded.require_normal_package({'packageVersion': '99'}), '99')
         self.assertEqual(decoded.require_normal_package({'packageVersion': '100'}), '100')
-        self.assertEqual(decoded.VERIFIED_CAPACITY_PACKAGES, frozenset({'90', '99', '100'}))
+        self.assertEqual(decoded.VERIFIED_CAPACITY_PACKAGES, frozenset({'90', '99', '100', '108'}))
         self.assertEqual(decoded.VERIFIED_NORMAL_PACKAGES, frozenset({'90', '98', '99', '100'}))
         self.assertNotIn('98', decoded.VERIFIED_CAPACITY_PACKAGES)
         with self.assertRaisesRegex(decoded.DecodeError, "101.*unverified"):
             decoded.require_normal_package({'packageVersion': '101'})
         with patch.object(decoded, 'validate'):
-            for version in ('99', '100'):
+            for version in ('99', '100', '108'):
                 empty = self.data(0, version)
                 party = decoded.order_capacity('party', empty)
                 takeout = decoded.order_capacity('takeout', empty)

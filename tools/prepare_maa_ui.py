@@ -136,6 +136,7 @@ def prepare(ui_dir):
     # Keep old diagnostic pipelines in source, but do not expose unvalidated
     # native Click/Scroll tasks in the new background-safe local UI.
     allowed = {
+        'RunLionLoop', 'RunLionAcquisition', 'RunOwnLionUP', 'RunLionRestaurant', 'RunFarmReset',
         'OpenDecodedDashboard',
         'OpenFarmHud',
         'ManualPlantingPreflight',
@@ -154,6 +155,7 @@ def prepare(ui_dir):
         'RunShortCyclePreview', 'RunShortCycleApply', 'RunShortCycle', 'RecognizeClockStart',
     }
     order = {
+        'RunLionLoop': -0.9, 'RunLionAcquisition': -0.8, 'RunOwnLionUP': -0.7, 'RunLionRestaurant': -0.65, 'RunFarmReset': -0.6,
         'OpenFarmHud': -2,
         'OpenDecodedDashboard': -1,
         'ManualPlantingPreflight': -0.5,

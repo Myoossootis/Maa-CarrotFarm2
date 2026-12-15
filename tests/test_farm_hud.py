@@ -47,6 +47,7 @@ class FarmHudModelTests(unittest.TestCase):
         desk.apply_control = Mock()
         desk.results = queue.Queue()
         desk.root = Mock()
+        desk._poll_timer = None
         desk.page = 'autorun'
         desk.show = Mock()
         desk.task_run = SimpleNamespace(poll=lambda: [], active=False)
@@ -230,6 +231,22 @@ class FarmHudWindowTests(unittest.TestCase):
             root.destroy()
 
     @unittest.skipUnless(tk_available(), 'tkinter display is unavailable')
+    def test_manual_poll_does_not_duplicate_timers_and_destroy_cancels_them(self):
+        import tkinter as tk
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            desk = farm_hud.FarmHud(root, interface=farm_hud.load_interface(), load_cache=False,
+                                     capture_frames=False, start_read=False)
+            timer = desk._poll_timer
+            desk.poll()
+            desk.poll()
+            self.assertEqual(timer, desk._poll_timer)
+        finally:
+            root.destroy()
+        self.assertIsNone(desk._poll_timer)
+
+    @unittest.skipUnless(tk_available(), 'tkinter display is unavailable')
     def test_autorun_is_the_first_page_and_monitor_keeps_the_log(self):
         import tkinter as tk
         root = tk.Tk()
@@ -319,6 +336,19 @@ class FarmHudWindowTests(unittest.TestCase):
 
 
 class FarmHudLaunchTests(unittest.TestCase):
+    def test_default_maa_and_cli_land_on_lion_without_starting_a_task(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(farm_hud, 'ROOT', Path(folder)), \
+                patch('tools.desktop_runtime.prepare', return_value='offline.exe'), \
+                patch.object(farm_hud.subprocess, 'Popen', return_value=SimpleNamespace(pid=55)) as spawn, \
+                patch.object(farm_hud.sys, 'argv', ['farm_hud', '--launch']), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(OpenFarmHud().run(SimpleNamespace(tasker=SimpleNamespace(stopping=False)), SimpleNamespace()))
+            farm_hud.main()
+        self.assertEqual(spawn.call_count, 2)
+        for call in spawn.call_args_list:
+            self.assertEqual(call.args[0][2:], ['--page=lion'])
+        self.assertIn('"auto_start": false', out.getvalue())
+
     def test_launch_cli_does_not_open_tk(self):
         with patch.object(farm_hud.sys, 'argv', ['farm_hud', '--launch', '--page', 'monitor']), \
              patch.object(farm_hud, 'launch_hud', return_value=77) as launch, \

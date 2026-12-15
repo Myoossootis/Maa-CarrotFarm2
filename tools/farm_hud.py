@@ -54,14 +54,19 @@ PAGES = (
 )
 DEV_PAGE = ('dev', '诊断步骤')
 PAGE_TITLES = dict(PAGES + (DEV_PAGE,))
+DEFAULT_DESKTOP_PAGE = 'lion'
 SHELL_ENTRIES = frozenset({'OpenFarmHud', 'RuntimePreflight'})
 TEMPLATE_META = (
-    dict(entry='RunLionLoop', label='狮王连续循环（收获UP）', kind='狮王循环', loop='本期到26／本轮上限／次数耗尽停止',
-         detail='开发中：后台导航尚未通过实机验收，请勿无人值守长测。自动选取、升级／刷新、员工排产、收取和领奖后继续；费用按整个循环累计，恢复不重置。'),
+    dict(entry='RunLionLoop', label='狮王连续循环（收获与餐厅UP）', kind='狮王循环', loop='本期到26／本轮上限／次数耗尽停止',
+         detail='先完成已接任务，再做本人升级的UP。员工种原料，磨坊制普通饲料。餐厅优先番茄和小麦，缺单免费更换。狮王刷新预算跨轮累计。'),
     dict(entry='RunLionAcquisition', label='狮王选取／升级／刷新', kind='狮王任务', loop='选好一个UP后停止',
-         detail='默认20礼券档，可选2／20。保留≥80铃铛且拥有员工的UP，跳过星级和他人预留；选取完成后返回农场，条件执行从本人UP入口接续。'),
-    dict(entry='RunOwnLionUP', label='本人已接收获UP（一任务）', kind='狮王任务', loop='确认领奖并返回后停止',
-         detail='保持指定员工上阵，按当前容量分批排产和收取，回读本人任务进度后领奖；不接新任务。'),
+         detail='优先本人已接和本人升级的UP。跳过星级和他人预留。本人升级的UP暂不可做时保留，不接普通任务刷新。选好后从本人UP入口继续。'),
+    dict(entry='RunOwnLionUP', label='完成本人已接UP', kind='狮王任务', loop='确认领奖并返回后停止',
+         detail='保持指定员工上阵，自动执行收获或餐厅UP。核对进度后领奖并返回农场。'),
+    dict(entry='RunLionRestaurant', label='餐厅UP定向接取', kind='狮王任务', loop='核对指定槽位，接取一次后停止',
+         detail='在狮王页查看槽位和任务编号。按当前目标核对员工、聚会及外卖次数与共享材料，接取后停止。跳过星级、他人预留及冲突槽，不升级、不交单。'),
+    dict(entry='RunFarmReset', label='农田复原', kind='员工安排', loop='逐块核对三块农田后停止',
+         detail='领取已完成的农田产物，核对入库后清空对应的重复计划。保留在产计划，不动牧场或工坊。'),
     dict(entry='RunDailyBatchOrders', label='聚会与外卖（自动调度）', kind='订单调度', loop='各日 12 次',
          detail='先做还能做的批次。两类都冷却时才等待。'),
     dict(entry='RunDailyPartyOrders', label='聚会订单', kind='订单', loop='各日 12 次，冷却时退出',
@@ -345,9 +350,9 @@ def inventory_lines(snapshot):
     return [f"{row['name']}    × {row['count']}" for row in rows]
 
 
-def monitor_stream_command(python):
+def monitor_stream_command(python, width=144):
     """One resident FramePool process. It never receives a click or an apply flag."""
-    return [python, '-u', '-X', 'utf8', str(CAPTURE_SCRIPT), '--stream', '--fps', '8', '--max-width', '144']
+    return [python, '-u', '-X', 'utf8', str(CAPTURE_SCRIPT), '--stream', '--fps', '8', '--max-width', str(width)]
 
 
 def read_exact(stream, size):
@@ -363,7 +368,8 @@ def read_exact(stream, size):
 class MonitorStream:
     """Read paced preview packets. The newest frame replaces one that is still waiting."""
 
-    def __init__(self, python=None):
+    def __init__(self, python=None, width=144):
+        self.width = width
         self.python = python or sys.executable
         self.process = None
         self.frames = queue.Queue(maxsize=1)
@@ -372,7 +378,7 @@ class MonitorStream:
         if self.process is not None and self.process.poll() is None:
             return
         self.process = subprocess.Popen(
-            monitor_stream_command(self.python), cwd=ROOT, stdin=subprocess.DEVNULL,
+            monitor_stream_command(self.python, self.width), cwd=ROOT, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         threading.Thread(target=self._read, daemon=True).start()
@@ -455,16 +461,15 @@ def set_app_identity():
             raise OSError(f'Cannot set application identity: {result}')
 
 
-def launch_hud(page='autorun'):
+def launch_hud(page=DEFAULT_DESKTOP_PAGE):
     """Spawn only this window. Used by the Maa custom action and the CLI."""
     if page not in PAGE_TITLES:
         raise ValueError(page)
-    pythonw = Path(sys.executable).with_name('pythonw.exe')
-    interpreter = str(pythonw) if pythonw.exists() else sys.executable
+    from tools.desktop_runtime import prepare
+    runtime = prepare()
     log = ROOT / '.tmp/farm_hud/window.log'
     log.parent.mkdir(parents=True, exist_ok=True)
-    command = [interpreter, '-X', 'utf8', str(Path(__file__).resolve()), '--page', page,
-               '--app-version', load_interface()['version'], '--live']
+    command = [str(runtime), str(ROOT / 'app/main.cjs'), '--page=' + page]
     with log.open('a', encoding='utf-8') as stream:
         process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stream, stderr=stream,
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -558,9 +563,26 @@ class FarmHud:
         self.log('自动化界面已打开。尚未向游戏发送输入。')
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.show(self.page)
-        root.after(100, self.poll)
-        if start_read:
-            root.after(200, self.refresh)
+        self._poll_timer = root.after(100, self._poll_tick)
+        self._startup_timer = root.after(200, self._initial_read) if start_read else None
+        root.bind('<Destroy>', self._cancel_timers, add='+')
+
+    def _initial_read(self):
+        self._startup_timer = None
+        if not self.closing:
+            self.refresh()
+
+    def _poll_tick(self):
+        self._poll_timer = None
+        self.poll()
+
+    def _cancel_timers(self, event):
+        if event.widget is not self.root:
+            return
+        for timer in (self._poll_timer, self._startup_timer):
+            if timer is not None:
+                self.root.after_cancel(timer)
+        self._poll_timer = self._startup_timer = None
 
     def current_template(self):
         return self.templates[self.template_index]
@@ -747,7 +769,8 @@ class FarmHud:
                     self.last_frame_error = None
                     self.monitor_photo = self.tk.PhotoImage(data=payload)
                     self.screen_label.configure(image=self.monitor_photo, text='')
-        self.root.after(100, self.poll)
+        if self._poll_timer is None:
+            self._poll_timer = self.root.after(100, self._poll_tick)
 
     def _build_shell(self):
         tk = self.tk
@@ -1020,15 +1043,6 @@ class FarmHud:
                     fill({name: task_settings.option_default(option) for name, option in options.items()})
                     feedback.set('已填入默认值，点击保存后生效。')
                     return
-                if action == 'maa':
-                    current = {name: task_settings.option_default(option) for name, option in options.items()}
-                    imported = task_settings.maa_settings(catalog=self.interface).get(entry, {})
-                    current.update(imported)
-                    task_settings.save_task(entry, {})
-                    fill(current)
-                    source = 'Maa任务配置' if imported else '默认值'
-                    feedback.set(f'已改用{source}，下一次启动此任务时生效。')
-                    return
                 current = option_values(variables, options)
                 task_settings.save_task(entry, current)
                 feedback.set('已保存，下一次启动此任务时优先使用；当前运行不变。')
@@ -1036,7 +1050,7 @@ class FarmHud:
             except (ValueError, OSError) as error:
                 feedback.set(f'未保存：{error}')
 
-        for index, (label, action) in enumerate((('保存配置', 'save'), ('恢复默认', 'defaults'), ('改用Maa选项', 'maa'))):
+        for index, (label, action) in enumerate((('保存配置', 'save'), ('恢复默认', 'defaults'))):
             ttk.Button(buttons, text=label, command=lambda value=action: apply(value)).grid(
                 row=index // 2, column=index % 2, sticky='ew', padx=(0, 6), pady=3)
         buttons.columnconfigure(0, weight=1)
@@ -1066,15 +1080,16 @@ class FarmHud:
 
     def _page_lion(self):
         from tools.lion_workflow import review, lines
+        from tools.lion_loop_operation import summary
         card = self.tk.Frame(self.stage, bg=WHITE, highlightbackground=LINE, highlightthickness=1)
         card.pack(fill='both', expand=True)
-        self._card_title(card, '狮王任务检查', '实际执行：自动运行设置 → 狮王连续循环（收获UP）')
+        self._card_title(card, '狮王任务检查', '实际执行：自动运行设置 → 狮王连续循环（收获与餐厅UP）')
         self.tk.Button(card, text='只读刷新狮王', command=self.refresh, bg=WHITE, fg=NAV,
                        relief='flat', font=(FONT, 10)).pack(anchor='w', padx=16, pady=(0, 8))
-        self.tk.Label(card, text='请先在游戏中打开狮王任务板以载入完整90槽，再点只读刷新。检查不会执行任务。',
+        self.tk.Label(card, text='循环进度来自最近一次循环回执。要核对全部90槽，请在空闲时打开任务板并刷新。',
                       bg=WHITE, fg=MUTED, anchor='w', font=(FONT, 10)).pack(fill='x', padx=16, pady=(0, 8))
         box = self._scroll_text(card)
-        self._fill_text(box, lines(review(self.snapshot)))
+        self._fill_text(box, summary() + '\n\n' + lines(review(self.snapshot)))
 
     def _page_settings(self):
         from tkinter import ttk
@@ -1263,7 +1278,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--launch', action='store_true', help='open a detached operations window')
     parser.add_argument('--live', action='store_true', help='read the local cache once at startup')
-    parser.add_argument('--page', choices=tuple(PAGE_TITLES), default='autorun')
+    parser.add_argument('--page', choices=tuple(PAGE_TITLES), default=DEFAULT_DESKTOP_PAGE)
     parser.add_argument('--snapshot', type=Path, default=SNAPSHOT)
     parser.add_argument('--app-version', help='version of the requested interface instance')
     args = parser.parse_args()

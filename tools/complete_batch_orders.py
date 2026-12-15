@@ -16,8 +16,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
-from maa.controller import Win32Controller
-from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+
+if __package__:
+    from .game_controller import Win32Controller
+else:
+    from game_controller import Win32Controller
 from maa.resource import Resource
 from maa.tasker import Tasker
 
@@ -360,12 +363,7 @@ def run_batch(
     try:
         delivery = recover_accept_intent(delivery, delivery_path)
         products = load_products()
-        controller = Win32Controller(
-            hWnd=find_window(),
-            screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-            mouse_method=MaaWin32InputMethodEnum.PostMessage,
-            keyboard_method=MaaWin32InputMethodEnum.PostMessage,
-        )
+        controller = Win32Controller(hWnd=find_window())
         resource = Resource()
         tasker = Tasker()
         tasker.set_save_draw(False)

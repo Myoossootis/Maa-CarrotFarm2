@@ -11,6 +11,7 @@ function extraOf(s){return Object.fromEntries(String(s||'').split(';').filter(Bo
 const ROOT=path.resolve(__dirname,'..');
 const APP='wx2d7c1a53c1bd45e1';
 const MODES=['inventory','orders','employees','production','automation','lion_counter','family','all','serve'];
+const VERIFIED_LION_PACKAGES=new Set(['100','108']);
 const PRODUCT_TYPES=new Set([7,11,23,94]);
 
 function argumentsOf(argv){
@@ -154,7 +155,9 @@ function configuration(applet){
   const prices=tables.get('cfg_price')||[];
   const lionLevels=(tables.get('cfg_level')||[]).filter(x=>x.type===7&&x.item_id===3921);
   const playerLevels=(tables.get('cfg_level')||[]).filter(x=>x.type===0&&x.item_id===0).sort((a,b)=>a.level-b.level);
-  return {version,items,language,tasks,bellRewards,dropBoxes,orderLevels,outputs,prices,playerLevels,lionLevels,name};
+  const staffById=new Map((tables.get('cfg_staff')||[]).map(x=>[x.id,x]));
+  const bagSkills=new Map((tables.get('cfg_level')||[]).filter(x=>x.type===3&&x.item_id===79).map(x=>[x.level,x]));
+  return {version,items,language,tasks,bellRewards,dropBoxes,orderLevels,outputs,prices,playerLevels,lionLevels,name,staffById,bagSkills};
 }
 
 function itemAmounts(raw,config){
@@ -199,7 +202,9 @@ function inventoryOf(bag,config,now){
 // entry; do not invent ticks here. No client package is in this repo, so
 // there is no SceneGuestOrderLogic byte check.
 // Other packages stay incomplete; do not infer 0.
-const VERIFIED_CAPACITY_PACKAGES=new Set(['90','99','100']);
+// 108 verified 2026-12-13: 101/102 -> 103/104 -> 501/502, 3600 s,
+// day_limit=limit=6. A missing token can coexist with a full order board.
+const VERIFIED_CAPACITY_PACKAGES=new Set(['90','99','100','108']);
 const CAPACITY_ORDERS=[['party',101],['takeout',102]];
 // Verified token identity from the v90 static check. ref_id is still read from
 // config; a different id fails closed instead of being treated as that balance.
@@ -392,6 +397,21 @@ function ordersOf(bag,config,inventory){
     }));
 }
 
+function employeeBagLimit(id,detail,config){
+  // Client 108. A farm employee's base bag plus their explicitly equipped
+  // bag skill. Other bonuses are not used to enlarge a wave.
+  const staff=config.staffById?.get(id);
+  if(config.version!=='108'||staff?.type!==3||!Number.isInteger(staff.dispatch_bag_limit)||
+      staff.dispatch_bag_limit<=0||staff.dispatch_bag_limit>20) return null;
+  const equipped=String(detail.skills||'').split('#').filter(x=>x.startsWith('79_'));
+  if(equipped.length!==1||!/^79_[1-3]$/.test(equipped[0])) return null;
+  const level=Number(equipped[0].slice(3)),skill=config.bagSkills?.get(level);
+  if(skill?.item_id!==79||skill.type!==3||skill.level!==level) return null;
+  const {skill_id,value}=extraOf(skill.params);
+  if(skill_id!=='14'||value!==['','30','40','56'][level]) return null;
+  return staff.dispatch_bag_limit+Number(value);
+}
+
 function employeesOf(bag,common,config){
   const buildings=new Set([12,284,285,17,723,28,286,32,878]);
   const byUid=new Map(bag.map(x=>[x[0],x]));
@@ -400,7 +420,9 @@ function employeesOf(bag,common,config){
     const employees=String(extra.equip_ids||'').split('_').filter(Boolean).map(Number).map(uid=>{
       const staff=byUid.get(uid);if(!staff) return {uid,available:false};
       const detail=extraOf(staff[3]);
-      return {uid,itemId:staff[1],name:config.name(staff[1]),level:Number(detail.lv)||1};
+      const bagLimit=employeeBagLimit(staff[1],detail,config);
+      return {uid,itemId:staff[1],name:config.name(staff[1]),level:Number(detail.lv)||1,
+        ...(bagLimit!==null?{bagLimit}:{})};
     });
     return {buildingUid:x[0],buildingItemId:x[1],buildingName:config.name(x[1]),employees,
       targets:flatItemAmounts(extra.ae_items,config),accumulated:flatItemAmounts(extra.g_items,config),
@@ -435,20 +457,29 @@ function taskDescription(id,config,includeUpgrade=true){
     requirement={kind:'regular_harvest',productItemId:condition[2],count:condition[3]};
   else if(condition.every(Number.isSafeInteger)&&condition[0]===3949&&condition.length===3&&condition[1]>0&&condition[2]>0)
     requirement={kind:'star_orders',stars:condition[1],count:condition[2]};
+  if(config.version==='108'&&requirement.kind==='harvest'){
+    const outputs=[...(config.outputs?.values()||[])].filter(o=>o.item_id===requirement.productItemId&&[1,5].includes(o.type));
+    if(outputs.length===1&&Number.isSafeInteger(outputs[0].cd)&&outputs[0].cd>0){
+      requirement.growSeconds=outputs[0].cd;
+      requirement.needsFeed=outputs[0].type===5;
+    }
+  }
   const upgradeItemId=Number(params.mutation_id)||null;
   // Package100: the upgrade button is a COST, not the resulting bell reward.
   // Only one forward edge is exposed; malformed/cyclic targets cannot recurse.
   const upgrade=includeUpgrade&&upgradeItemId&&config.tasks.has(upgradeItemId)?
     {taskItemId:upgradeItemId,...taskDescription(upgradeItemId,config,false)}:null;
   const limit=Number(extraOf(config.items.get(5554)?.params).limit);
-  const upgradeCost=upgrade&&config.version==='100'&&Number.isSafeInteger(limit)&&limit>0?
+  const upgradeCost=upgrade&&VERIFIED_LION_PACKAGES.has(config.version)&&Number.isSafeInteger(limit)&&limit>0?
     {itemId:4030,count:Math.min(2*rewards[0].item_num_min-2,limit)}:null;
   const rootRows=config.dropBoxes?.get(task.reward_box_id)||[];
   const childRows=config.dropBoxes?.get(72100)||[];
   const fixed=(row,item,count)=>row&&row.item_id===item&&row.item_num_min===count&&row.item_num_max===count&&
     row.drop_type===1&&row.drop_rate===10000&&!row.action_id&&!row.non_item_id&&!row.need_player_level&&
     !row.params&&!row.drop_num_min&&!row.drop_num_max;
-  const completionCounter=config.version==='100'&&rootRows.length===1&&childRows.length===1&&
+  const carrierVerified=config.version==='100'||(config.items.get(5740)?.item_type===25&&
+    extraOf(config.items.get(5740)?.params).real_item_id==='2739');
+  const completionCounter=VERIFIED_LION_PACKAGES.has(config.version)&&carrierVerified&&rootRows.length===1&&childRows.length===1&&
     fixed(rootRows[0],3638,rewards[0].item_num_min)&&String(rootRows[0].sub_box_ids)==='72100'&&
     fixed(childRows[0],5740,1)&&!childRows[0].sub_box_ids?{itemId:5740,count:1,carrierItemId:2739}:null;
   return {text,condition:task.check_condi,target:description.startsWith('完成')?args[1]:args[2],
@@ -484,7 +515,7 @@ function familyContextOf(inventory,config){
     periodTarget:26,completed:null,quotaVerified:false,
     rawQuotaRows:rows.filter(x=>x.itemId===3956).map(x=>({uid:x.uid,count:x.count,expiresAt:x.expiresAt})),
     quitStartedUnix,
-    rules:config?.version==='100'?{quitCooldownSeconds:Number(extraOf(config.items.get(3921)?.params).cd),
+    rules:VERIFIED_LION_PACKAGES.has(config?.version)?{quitCooldownSeconds:Number(extraOf(config.items.get(3921)?.params).cd),
       refreshTiers,voucherItemId:4030}:null,
     personalTasks:config?.tasks?rows.filter(x=>config.tasks.has(x.itemId)).map(x=>({
       ...familyTaskDefinition(x.itemId,x.extra,config),uid:x.uid,taskItemId:x.itemId,
@@ -552,7 +583,12 @@ function familyPeriodOf(records,bag,now){
   // only make identity ambiguous; it can never be selected as the newest one.
   const otherMatch=[...memberUids].some(uid=>uid!==self&&names.some(x=>x.uid===uid&&x.level===selfLevel)&&
     scores.some(x=>x.uid===uid&&x.completed===values[0].completed&&x.points===values[0].points));
-  return {...unique[0],...values[0],source:'shared_3921_and_3972',selfUid:self,
+  // A level badge can be unreadable at small window sizes. Only a complete
+  // roster with no other variant sharing BOTH values permits pair matching.
+  const scorePairUnique=cohortComplete&&scores.every(x=>Number.isSafeInteger(x.completed)&&x.completed>=0&&
+    Number.isSafeInteger(x.points)&&x.points>=0&&(x.uid===self||
+    x.completed!==values[0].completed||x.points!==values[0].points));
+  return {...unique[0],...values[0],scorePairUnique,source:'shared_3921_and_3972',selfUid:self,
     selfName,selfNameUnique:selfName!==null&&nameUids.size===1,selfLevel,
     identityTripleUnique:selfLevel!==null&&cohortComplete&&!otherMatch};
 }
@@ -570,7 +606,7 @@ function familyFromRecords(records,bag,config,now){
     if(!variants.some(x=>x.uid===record.uid&&JSON.stringify(x.extra)===JSON.stringify(extra))) variants.push({...record,extra});
     slots.set(slot,variants);
   }
-  if(slots.size!==90) throw Error('Incomplete shared board: '+slots.size+'/90 slots. Open the shared task board and retry.');
+  if(slots.size!==90) throw Object.assign(Error('Incomplete shared board: '+slots.size+'/90 slots. Open the shared task board and retry.'),{code:'FAMILY_NOT_LOADED'});
   const member=uid=>uid?{uid,name:members.get(uid)||null}:null;
   const tasks=[...slots].sort((a,b)=>a[0]-b[0]).map(([slot,variants])=>{
     if(variants.length!==1) return {slot,uid:null,taskItemId:null,status:'unknown',cacheConflict:true,
@@ -610,14 +646,14 @@ function familyOf(options,processes,hints,bag,config,now){
     let board;
     try{board=familyFromRecords(result.records,bag,config,now);}
     catch(error){
-      if(!error.message.startsWith('Incomplete shared board:')) throw error;
+      if(error.code!=='FAMILY_NOT_LOADED') throw error;
       incomplete=error;
       continue;
     }
     hints.game={pid:process.pid,born:process.born};
     return board;
   }
-  throw incomplete||Error('No readable family board in running WeChatAppEx; open the shared task board first.');
+  throw incomplete||Object.assign(Error('No readable family board in running WeChatAppEx; open the shared task board first.'),{code:'FAMILY_NOT_LOADED'});
 }
 
 function familyCounterOf(options,processes,hints,bag,now){
@@ -726,7 +762,7 @@ function serve(options){
       const {report}=reader.read(request.mode||'automation');
       process.stdout.write(JSON.stringify({id:request.id,ok:true,report})+'\n');
     }catch(error){
-      process.stdout.write(JSON.stringify({id:request.id,ok:false,error:error.message})+'\n');
+      process.stdout.write(JSON.stringify({id:request.id,ok:false,code:error.code,error:error.message})+'\n');
     }
   });
 }

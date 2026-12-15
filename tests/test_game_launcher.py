@@ -37,14 +37,25 @@ class GameLauncherTests(unittest.TestCase):
             launch.ensure_open(check_cancelled=lambda: (_ for _ in ()).throw(TaskCancelled()))
         start.assert_not_called()
 
-    def test_previews_do_not_open_game_but_live_tasks_do(self):
+    def test_previews_skip_window_check_and_live_tasks_only_probe(self):
         from tools import hud_task_runner as runner, decoded_runtime as decoded
-        with patch.object(launch, 'ensure_open') as ensure, patch.object(decoded, 'snapshot', return_value={'packageVersion':'100'}):
+        with patch.object(launch, 'require_open') as ensure, patch.object(decoded, 'snapshot', return_value={'packageVersion':'100'}):
             runner.check_business_version({'entry':'RunShortCyclePreview'})
             runner.check_business_version({'entry':'RunShortCycle', 'options':{'周期运行模式':'仅预览'}})
             ensure.assert_not_called()
             runner.check_business_version({'entry':'RunNormalOrderLoop'})
             ensure.assert_called_once()
+
+    def test_no_business_task_can_auto_launch_a_missing_game(self):
+        from tools import hud_task_runner as runner, decoded_runtime as decoded
+        with patch.object(launch, 'game_windows', return_value=[]), \
+                patch.object(launch.os, 'startfile', create=True) as opened, \
+                patch.object(decoded, 'snapshot') as read:
+            for entry in ('RunLionLoop', 'RunOwnLionUP', 'RunFarmReset', 'CloseOfflineIncome'):
+                with self.assertRaisesRegex(RuntimeError, '未找到游戏'):
+                    runner.check_business_version({'entry':entry})
+            read.assert_not_called()
+            opened.assert_not_called()
 
     def test_missing_protocol_reports_actionable_error(self):
         with patch.object(launch, 'game_windows', return_value=[]), \

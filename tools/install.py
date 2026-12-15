@@ -12,21 +12,14 @@ except ModuleNotFoundError as e:
         "Or add it to your project's requirements."
     ) from e
 
-from configure import configure_ocr_model
+if __package__:
+    from .configure import configure_ocr_model
+else:
+    from configure import configure_ocr_model
 
 
 working_dir = Path(__file__).parent.parent.resolve()
 install_path = working_dir / Path("install")
-version = len(sys.argv) > 1 and sys.argv[1] or "v0.0.1"
-
-# the first parameter is self name
-if sys.argv.__len__() < 4:
-    print("Usage: python install.py <version> <os> <arch>")
-    print("Example: python install.py v1.0.0 win x86_64")
-    sys.exit(1)
-
-os_name = sys.argv[2]
-arch = sys.argv[3]
 
 
 def get_dotnet_platform_tag():
@@ -138,25 +131,46 @@ def install_chores():
 
 
 def install_agent():
-    shutil.copytree(
-        working_dir / "agent",
-        install_path / "agent",
-        dirs_exist_ok=True,
-    )
-    # Backend uses the same CLI modules as local debugging. Do not ship runtime
-    # inventories, screenshots, logs, or a developer's virtual environment.
-    shutil.copytree(working_dir / "tools", install_path / "tools",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"), dirs_exist_ok=True)
-    for relative in ("employee_capabilities.json", "backpack_crops/registry.json", "feed_mutations.json"):
+    # Both packages are flat. Never recursively ship a local experiment,
+    # decoded account data or cache folders from a development tree.
+    for name in ('agent', 'tools'):
+        target = install_path / name
+        target.mkdir(parents=True, exist_ok=True)
+        for source in (working_dir / name).iterdir():
+            if not source.is_file() or source.is_symlink() or source.name.startswith(('cocos_', '_pkg')):
+                continue
+            if (source.suffix in ('.py', '.ps1') or source.name in
+                    ('requirements.txt', 'read_only_game_state.cjs', 'read_only_production.cjs')):
+                shutil.copy2(source, target / source.name)
+    for relative in ("employee_capabilities.json", "backpack_crops/registry.json", "feed_mutations.json",
+                     "decoded_products.json", "manual_planting_geometry.json", "manual_planting_ui.json"):
         destination = install_path / "assets" / "catalog" / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(working_dir / "assets" / "catalog" / relative, destination)
 
 
+def install_desktop():
+    # The root interface belongs to the trimmed Maa launcher. The independent
+    # workbench validates its complete template catalog under assets/ instead.
+    files = ['assets/interface.json', 'assets/carrot_farm.ico', '启动萝卜家园自动化.cmd',
+             '启动萝卜家园自动化.ps1', 'docs/FOREGROUND_SAFE_INPUT.md', 'CHANGELOG.md']
+    files += ['app/' + name for name in ('index.html', 'main.cjs', 'preload.cjs', 'ui.js',
+                                         'style.css', 'seal.svg', 'valley.svg')]
+    for relative in files:
+        target = install_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(working_dir / relative, target)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        sys.exit("Usage: python install.py <version> <os> <arch>")
+    version, os_name, arch = sys.argv[1:]
     install_deps()
     install_resource()
     install_chores()
     install_agent()
+    if (os_name, arch) == ('win', 'x86_64'):
+        install_desktop()
 
     print(f"Install to {install_path} successfully.")

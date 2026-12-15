@@ -59,6 +59,27 @@ class RunLionAcquisition(CustomAction):
                                  '--budget', str(parameters['budget'])], is_stopping=stopping, script='run_lion_acquisition.py')
 
 
+class RunFarmReset(CustomAction):
+    def run(self, context, argv) -> bool:
+        stopping = lambda: context.tasker.stopping
+        if stopping() or not wait_for_background_ready(is_stopping=stopping):
+            return False
+        return run_cycle_worker(['--apply'], is_stopping=stopping, script='run_farm_reset.py')
+
+
+class RunLionRestaurant(CustomAction):
+    def run(self, context, argv) -> bool:
+        stopping = lambda: context.tasker.stopping
+        parameters, _ = action_values(context, argv)
+        slot, task_id = parameters['slot'], parameters['task_id']
+        if type(slot) is not int or not 1 <= slot <= 90 or type(task_id) is not int or task_id <= 0:
+            raise ValueError('请填写狮王槽位和任务编号')
+        if stopping() or not wait_for_background_ready(is_stopping=stopping):
+            return False
+        return run_cycle_worker(['--apply', '--slot', str(slot), '--task-id', str(task_id)],
+                                is_stopping=stopping, script='run_lion_restaurant.py')
+
+
 class RunLionLoop(CustomAction):
     def run(self, context, argv) -> bool:
         stopping = lambda: context.tasker.stopping
@@ -68,7 +89,11 @@ class RunLionLoop(CustomAction):
             raise ValueError('狮王刷新至少选择一档')
         if stopping() or not wait_for_background_ready(is_stopping=stopping):
             return False
-        return run_cycle_worker(['--apply','--tiers',*tiers,'--max-refreshes',str(parameters['max_refreshes']),
+        goal = node.get('attach',{}).get('lion_goal','all')
+        if goal not in ('all','beef','restaurant'):
+            raise ValueError('请重新选择狮王运行目标')
+        selection = [] if goal=='all' else ['--goal',goal]
+        return run_cycle_worker(['--apply',*selection,'--tiers',*tiers,'--max-refreshes',str(parameters['max_refreshes']),
             '--budget',str(parameters['budget']),'--max-tasks',str(parameters['max_tasks']),
             '--poll-seconds',str(parameters['poll_seconds'])], is_stopping=stopping,script='run_lion_loop.py')
 

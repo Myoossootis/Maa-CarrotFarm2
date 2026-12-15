@@ -14,10 +14,16 @@ def supports(task):
     legacy = ('completionCounter' not in task and task.get('taskItemId') == 3875 and requirement.get('productItemId') == 29
               and (task.get('bellReward') or {}).get('count') == 82)
     counter = task.get('completionCounter')
-    return (task.get('isUpgraded') is True and requirement.get('kind') == 'harvest'
-            and type((task.get('bellReward') or {}).get('count')) is int and task['bellReward']['count'] >= 80
-            and (legacy or counter == dict(itemId=5740, count=1, carrierItemId=2739))
-            and bool(production_slots(dict(productName=product_name(task)))))
+    if (task.get('isUpgraded') is not True or type((task.get('bellReward') or {}).get('count')) is not int
+            or task['bellReward']['count']<80 or not (legacy or counter==dict(itemId=5740,count=1,carrierItemId=2739))):
+        return False
+    if requirement.get('kind')=='party_takeout':
+        target=task.get('target')
+        staff=requirement.get('staffItemId')
+        return (not legacy and type(target) is int and 1<=target<=6 and requirement.get('count')==target
+                and requirement.get('workplace')=='restaurant' and type(staff) is int and staff>0
+                and task.get('condition')==f'3944,{staff},3948,{target}')
+    return requirement.get('kind')=='harvest' and bool(production_slots(dict(productName=product_name(task))))
 
 
 def product_name(task):
@@ -56,7 +62,7 @@ def acquisition_root(data):
     root = acquisition.ROOT / key / 'execution'
     pointer = read(root / 'active.json')
     if not pointer:
-        current = bind(data)
+        current = bind(data, selected=record)
         if current['slotUid'] != task['uid'] or current['personalUid'] != record['readyPersonalUid']:
             raise decoded.DecodeError('选取回执与本人任务实例不一致，不能绑定执行')
     return root
@@ -67,6 +73,10 @@ def personal(binding, data):
     if len(rows) != 1 or rows[0]['itemId'] != binding['taskItemId'] or int(rows[0]['extra'].get('r_id', 0)) != binding['slotUid']:
         raise decoded.DecodeError('本人狮王任务实例已改变或消失，停止且不接新任务')
     row = rows[0]
+    if (binding.get('packageVersion') == '108' and row['extra'].get('tk_c') == ''
+            and str(row['extra'].get('status')) == '1'
+            and binding.get('emptyProgressProof') == [row['uid'], binding['target']]):
+        return row, 0
     checks = str(row['extra'].get('tk_c', '')).split('#')
     if len(checks) != 1 or not checks[0].startswith('3944_') or not checks[0][5:].isdigit():
         raise decoded.DecodeError('本人UP进度未确认，不按0处理')
@@ -76,7 +86,7 @@ def personal(binding, data):
 def validate_task(binding, data, *, producing=False):
     decoded.validate(data)
     context = data.get('familyContext') or {}
-    if data['packageVersion'] != binding['packageVersion'] or binding['packageVersion'] != '100':
+    if data['packageVersion'] != binding['packageVersion'] or binding['packageVersion'] not in decoded.VERIFIED_LION_PACKAGES:
         raise decoded.DecodeError('狮王任务版本改变或未核对')
     if any(context.get(key) != binding[key] for key in ('selfUid', 'familyUid', 'season')):
         raise decoded.DecodeError('本人、家族或狮王期数改变')
@@ -89,8 +99,11 @@ def validate_task(binding, data, *, producing=False):
     if producing and (state != 1 or current >= binding['target']):
         raise decoded.DecodeError('任务已满足或不可生产，禁止新增排产')
     staff = [s for s in context.get('staff', []) if s['itemId'] == binding['staffItemId']]
-    if not any(p['buildingItemId'] in (12, 284, 285, 17, 723, 28, 286) for s in staff for p in s.get('posts', [])):
-        raise decoded.DecodeError('指定UP员工不在农场上阵，停止生产及领奖')
+    restaurant = binding.get('kind')=='party_takeout'
+    posts = (5,) if restaurant else (12,284,285,17,723,28,286)
+    if not any(p['buildingItemId'] in posts for s in staff for p in s.get('posts', [])):
+        place='餐厅' if restaurant else '农场'
+        raise decoded.DecodeError(f'指定UP员工不在{place}上阵，停止生产及领奖')
     return dict(current=current, status=state)
 
 
@@ -121,7 +134,7 @@ def bind(data, *, selected=None):
                   'acceptor':dict(uid=context['selfUid'])}
     requirement = task.get('requirement') or {}
     if not supports(task):
-        raise decoded.DecodeError('该UP产物／奖励契约未接入已核对的收获执行器，保留任务')
+        raise decoded.DecodeError('该UP目标或奖励无法核对，保留任务')
     if type(task.get('target')) is not int or task['target'] <= 0:
         raise decoded.DecodeError('UP目标数量未知')
     rows = [r for r in data['inventory']['records'] if r['itemId'] == task['taskItemId'] and int(r['extra'].get('r_id', 0)) == task['uid']]
@@ -132,8 +145,19 @@ def bind(data, *, selected=None):
     binding = {k: context[k] for k in ('selfUid', 'familyUid', 'season')}
     binding.update(packageVersion=data['packageVersion'], slot=task['slot'], slotUid=task['uid'],
                    personalUid=rows[0]['uid'], taskItemId=task['taskItemId'], staffItemId=requirement['staffItemId'],
-                   productItemId=requirement['productItemId'], productName=product_name(task), target=task['target'], deadlineUnix=task['deadlineUnix'],
+                   productItemId=requirement.get('productItemId'), productName=product_name(task), target=task['target'], deadlineUnix=task['deadlineUnix'],
                    bellReward=task['bellReward']['count'])
+    if requirement.get('needsFeed') is True:
+        binding['needsFeed'] = True
+    if requirement.get('kind')=='party_takeout':
+        if binding['packageVersion']!='108':
+            raise decoded.DecodeError('仅核对108版餐厅任务')
+        binding.update(kind='party_takeout', productName='聚会或外卖', productItemId=None)
+    period = (data.get('family') or {}).get('period') or {}
+    if period.get('season') == binding['season'] and type(period.get('endsUnix')) is int:
+        binding['deadlineUnix'] = min(binding['deadlineUnix'], period['endsUnix'])
+    if selected and selected.get('emptyProgressProof') == [binding['personalUid'], binding['target']]:
+        binding['emptyProgressProof'] = selected['emptyProgressProof']
     validate_task(binding, data)
     return binding
 
@@ -155,6 +179,8 @@ def begin(data, root=ROOT, *, selected=None):
     binding = bind(data,selected=selected)
     identity = uuid4().hex
     record = dict(id=identity, folder=str(root / identity), status='bound', binding=binding, waves=[])
+    if binding.get('kind')=='party_takeout' and selected and selected.get('ordersReady'):
+        record['orderCapacityProof']=selected['ordersReady']
     write_json(root / identity / 'task.json', record)
     write_json(root / 'active.json', dict(id=identity))
     return record

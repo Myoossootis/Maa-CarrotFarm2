@@ -14,8 +14,11 @@ import time
 from pathlib import Path
 
 import cv2
-from maa.controller import Win32Controller
-from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+
+if __package__:
+    from .game_controller import Win32Controller
+else:
+    from game_controller import Win32Controller
 from maa.pipeline import JOCR, JRecognitionType
 from maa.resource import Resource
 from maa.tasker import Tasker
@@ -73,14 +76,36 @@ SLOTS = {
 }
 
 
+def loading(frame):
+    """108 overlay dots occupy several quadrants around the screen centre."""
+    mask = cv2.inRange(frame[620:802,267:453], (192,0,192), (255,130,255))
+    if sum(cv2.countNonZero(mask[y:y+91,x:x+93]) > 48
+           for x in (0,93) for y in (0,91)) >= 3:
+        return True
+    # The warm-coloured loading spinner uses small separated dots on the
+    # same ring. Identify its geometry instead of colour-matching text.
+    hsv = cv2.cvtColor(frame[620:802,267:453], cv2.COLOR_BGR2HSV)
+    warm = cv2.inRange(hsv, (0,76,205), (39,255,255))
+    warm |= cv2.inRange(hsv,(0,0,215),(179,101,255))
+    dots = set()
+    for x,y,w,h,area in cv2.connectedComponentsWithStats(warm)[2][1:]:
+        if 6 <= w <= 22 and 6 <= h <= 22 and 35 <= area <= 380:
+            dx,dy = x+w/2-93, y+h/2-99
+            if 57**2 <= dx**2+dy**2 <= 78**2:
+                dots.add((dx>0,dy>0))
+    return len(dots) >= 3
+
+
 def screenshot(controller: Win32Controller):
-    job = controller.post_screencap().wait()
-    if not job.succeeded:
-        raise RuntimeError("Maa screenshot failed")
-    frame = job.get()
-    # Win32 client chrome can add a top letterbox (e.g. 720x1410). Crop back to
-    # the audited 720x1358 coordinate space used by templates and click targets.
-    return normalize_frame(frame)
+    for _ in range(64):
+        job = controller.post_screencap().wait()
+        if not job.succeeded:
+            raise RuntimeError("Maa screenshot failed")
+        frame = normalize_frame(job.get())
+        if not loading(frame):
+            return frame
+        time.sleep(.35)
+    raise RuntimeError('员工页面仍在加载，未继续点击')
 
 
 def locate(
@@ -920,10 +945,17 @@ def open_plan(controller: Win32Controller, slot_id: str):
     button_y = find_slot(controller, slot_id)
     # Left blue button is 工作计划. Green 上阵员工 must never be used here.
     click(controller, 230, button_y)
-    for _ in range(16):
+    for attempt in range(32):
         frame = screenshot(controller)
         if employee_page_state(frame) == "work_plan":
-            return frame, button_y
+            time.sleep(.35)
+            frame = screenshot(controller)
+            if employee_page_state(frame) == 'work_plan':
+                return frame, button_y
+        if (attempt == 15 and employee_page_state(frame) == 'employee_list'
+                and visible_slot_action(frame,slot_id) == (button_y,'work_plan')):
+            # A spinner can absorb navigation. Never replay a save or a collection.
+            click(controller,230,button_y)
         time.sleep(0.25)
     raise RuntimeError(f"work-plan dialog not recognized for {slot_id}")
 
@@ -937,16 +969,27 @@ def _field_work_plan_button_visible(frame) -> bool:
     return r > 160 and g > 120 and b < 100 and (r - b) > 80
 
 
-def reset_plan(controller: Win32Controller, tasker: Tasker, slot_id: str):
+def reset_plan(controller: Win32Controller, tasker: Tasker, slot_id: str, *, before_reset=None):
     frame, button_y = open_plan(controller, slot_id)
     score = match(frame, "rearrange_button.png", (150, 1010, 410, 150))
     if score < 0.75:
         raise RuntimeError("no active plan or rearrange button not recognized")
+    if before_reset is not None:
+        before_reset(decoded.snapshot())
     click(controller, 360, 1090)
     frame = screenshot(controller)
     if decoded.enabled():
+        # Client 108 commits a rearranged empty draft only when the editor closes.
+        # One dismissal, then wait for the actual plan and held items to disappear.
+        if (employee_page_state(frame) != 'work_plan' or saved_plan_rearrange_view(frame)
+                or match(frame, 'arrange_button.png', (360, 985, 290, 145)) < .75):
+            raise RuntimeError('未确认重新安排后的空白编辑页，不重复清空')
+        close_plan_dialog(controller)
         decoded.verify_plan(slot_id, {}, repeat=None)
-    elif capacity(tasker, frame) != (0, SLOTS[slot_id]["capacity"]):
+        if not decoded.is_idle(slot_id):
+            raise decoded.DecodeError('员工仍有物资或工作计划，复原未完成')
+        return {'slot': SLOTS[slot_id]['label'], 'reset': True, 'data_source': 'decoded'}
+    if capacity(tasker, frame) != (0, SLOTS[slot_id]["capacity"]):
         raise RuntimeError("plan reset did not clear employee capacity")
     click(controller, 57, 1280)
     time.sleep(0.5)
@@ -991,22 +1034,27 @@ def repeat_checkbox_scores(frame) -> tuple[float, float]:
 
 
 def repeat_checkbox_state(tasker: Tasker, frame) -> bool | None:
-    """Require the full control's text; an absent/ambiguous check is unknown.
+    """Require an identified editor. An ambiguous checkbox is unknown.
 
     Decide by comparative template scores: the unchecked and checked crops cross-
     talk around ~0.70, so a single lenient checked threshold (0.72) or a strict
     unchecked threshold (0.90) alone is brittle. Prefer the clearly higher score
     above REPEAT_CHECKBOX_MIN_SCORE with a margin.
     """
-    job = tasker.post_recognition(
-        JRecognitionType.OCR,
-        JOCR(roi=(150, 1110, 440, 75), expected=[r".*继续使用当前计划.*"], threshold=.3),
-        frame,
-    ).wait()
-    detail = job.get()
-    recognition = detail.nodes[0].recognition if detail and detail.nodes else None
-    if not recognition or not recognition.filtered_results:
-        return None
+    if decoded.enabled():
+        if (match(frame, 'work_plan_title.png', (235, 220, 270, 120)) < .75
+                or match(frame, 'arrange_button.png', (360, 985, 290, 145)) < .75):
+            return None
+    else:
+        job = tasker.post_recognition(
+            JRecognitionType.OCR,
+            JOCR(roi=(150, 1110, 440, 75), expected=[r".*继续使用当前计划.*"], threshold=.3),
+            frame,
+        ).wait()
+        detail = job.get()
+        recognition = detail.nodes[0].recognition if detail and detail.nodes else None
+        if not recognition or not recognition.filtered_results:
+            return None
     checked_score, unchecked_score = repeat_checkbox_scores(frame)
     if (
         unchecked_score >= REPEAT_CHECKBOX_MIN_SCORE
@@ -1030,7 +1078,7 @@ def ensure_repeat_checkbox(
 ) -> object:
     """Default is one-shot: leave the repeat-after-complete checkbox unchecked.
 
-    Locate state once; if a toggle is needed, click once and trust it.
+    Toggle at most once. Decoded workers verify the new state before saving.
     """
     checked = repeat_checkbox_state(tasker, frame)
     if checked is None:
@@ -1039,9 +1087,58 @@ def ensure_repeat_checkbox(
         return frame
     # Checkbox center audited near (520, 1148) in 720x1358 space.
     click(controller, 520, 1148)
-    # Toggle click = success; do not re-score the checkbox.
     time.sleep(0.25)
-    return screenshot(controller)
+    frame = screenshot(controller)
+    if decoded.enabled() and repeat_checkbox_state(tasker,frame) is not repeat:
+        raise decoded.DecodeError('重复生产开关未切到指定状态，不保存计划')
+    return frame
+
+
+def draft_slider(frame):
+    """Position of the orange thumb, independent of labels and inventory text."""
+    hsv = cv2.cvtColor(frame[919:991,90:510],cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv,(16,160,195),(24,255,255))
+    matches = [x+90+w//2 for x,y,w,h,area in cv2.connectedComponentsWithStats(mask)[2][1:]
+               if 20<=w<=34 and 33<=h<=47 and 620<=area<=1150]
+    return int(matches[0]) if len(matches)==1 else None
+
+
+def selected_field_crop(frame, crop):
+    _,x,y = CROPS[crop]
+    hsv = cv2.cvtColor(frame[y-52:y+52,x-52:x+52],cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv,(14,95,195),(25,255,255))
+    return cv2.countNonZero(mask[:,:9])>110 and cv2.countNonZero(mask[95:,:])>110
+
+
+def set_field_draft(controller, crop, quantity):
+    """108, 50-slot single ingredient. Absolute slider input is safe to realign."""
+    frame = screenshot(controller)
+    if not selected_field_crop(frame,crop) or draft_slider(frame) not in range(149,156):
+        raise decoded.DecodeError('未定位到选中作物和空白数量滑块，未保存')
+    # The thumb clamps at either end. Use the MAX button at the right edge,
+    # or a middle mark followed by a few decrements at the left edge.
+    anchor = 50 if quantity>=47 else max(4,quantity)
+    expected = 447 if anchor==50 else round(137 + 6.5*anchor)
+    for attempt in range(3):
+        if not selected_field_crop(frame,crop) or employee_page_state(frame)!='work_plan':
+            raise decoded.DecodeError('选中的作物或页面改变，未保存')
+        click(controller,615 if anchor==50 else expected+2,954)
+        time.sleep(.25)
+        frame = screenshot(controller)
+        found = draft_slider(frame)
+        if found is not None and abs(expected-found)<=2:
+            break
+        if found is None:
+            raise decoded.DecodeError('未定位到数量滑块，未保存')
+    else:
+        raise decoded.DecodeError('未对齐数量滑块，未保存计划')
+    for _ in range(anchor-quantity):
+        click(controller,85,954)
+        time.sleep(.35)
+        frame = screenshot(controller)
+    if not selected_field_crop(frame,crop):
+        raise decoded.DecodeError('滑块调节后作物改变，未保存')
+    return frame
 
 
 def configure_items(
@@ -1070,12 +1167,20 @@ def configure_items(
             )
         normalized_items[canonical] = normalized_items.get(canonical, 0) + int(quantity)
     items = normalized_items
+    local_limit = False
     if decoded.enabled():
-        blocker = decoded.assignment_blocker(slot_id)
+        current = decoded.snapshot() if before_save is not None or capacity_limit is not None else None
+        blocker = decoded.assignment_blocker(slot_id, current)
         if blocker:
             raise decoded.DecodeError(f'{slot_id}: {blocker}; preserving existing employee and physical production')
+        local_limit = current is not None and current.get('packageVersion') == '108'
+        if local_limit:
+            available = decoded.employee_wave_limit(slot_id, current, slot['capacity'])
+            worker = decoded.plan(slot_id, current)['employees'][0]['uid']
+            if sum(items.values()) > available or capacity_limit is not None and limit > available:
+                raise decoded.DecodeError('员工背包容量不足，保留当前计划')
     frame, button_y = open_plan(controller, slot_id)
-    if capacity_limit is not None:
+    if capacity_limit is not None and not local_limit:
         frame = confirm_empty_editor_capacity(controller, tasker, slot_id, capacity_limit)
     if not decoded.enabled():
         current_capacity = capacity(tasker, frame)
@@ -1092,10 +1197,14 @@ def configure_items(
         if score < 0.78:
             raise RuntimeError(f"{crop} template did not match work-plan slot: {score:.3f}")
         click(controller, x, y)
-        for _ in range(quantity):
-            click(controller, 547, 953)
+        if (local_limit and available==50 and slot_id in ('field_1','field_2','field_3') and len(items)==1
+                and limit==50 and crop in ('番茄','小麦','玉米','甘蔗','土豆')):
+            frame = set_field_draft(controller,crop,quantity)
+        else:
+            for _ in range(quantity):
+                click(controller, 547, 953)
+            frame = screenshot(controller)
         expected_total += quantity
-        frame = screenshot(controller)
         if decoded.enabled():
             # Draft counts are not persisted in MMKV. Do not manufacture a readback;
             # exact quantities are verified from the saved plan after the one save click.
@@ -1115,21 +1224,26 @@ def configure_items(
             observed_item = icon_quantity(tasker, frame, crop)
             if observed_item != quantity:
                 raise RuntimeError(f"{crop} changed unexpectedly: expected {quantity}, got {observed_item}")
-    if capacity_limit is not None:
+    if capacity_limit is not None and not local_limit:
         frame = confirm_draft_capacity(controller, tasker, slot_id, expected_total, capacity_limit)
     frame = ensure_repeat_checkbox(controller, frame, repeat=repeat, tasker=tasker)
     if match(frame, "arrange_button.png", (360, 985, 290, 145)) < 0.75:
         raise RuntimeError("arrange button not recognized")
+    if local_limit:
+        checked = decoded.snapshot()
+        if (decoded.assignment_blocker(slot_id, checked) or
+                decoded.employee_wave_limit(slot_id, checked, slot['capacity']) != available or
+                decoded.plan(slot_id, checked)['employees'][0]['uid'] != worker):
+            raise decoded.DecodeError('操作中员工或容量改变，未保存计划')
     if before_save is not None:
         if not decoded.enabled():
             raise RuntimeError('Durable save intent requires decoded state')
         before_save(decoded.snapshot())
     click(controller, 500, 1060)
-    frame = screenshot(controller)
-    if match(frame, "work_plan_button.png", (450, button_y - 60, 230, 120)) < 0.70:
-        raise RuntimeError("plan save did not return to employee list")
     if decoded.enabled():
         decoded.verify_plan(slot_id, items, repeat=repeat)
+    elif match(screenshot(controller), "work_plan_button.png", (115, button_y - 60, 240, 120)) < 0.70:
+        raise RuntimeError("plan save did not return to employee list")
     return {"items": items, "slot": slot["label"], "saved": True, "repeat": repeat, "one_shot": not repeat}
 
 
@@ -1234,12 +1348,7 @@ def main() -> int:
         print(f"dry run: {SLOTS[args.slot]['label']}, {action}; add --apply to save")
         return 0
 
-    controller = Win32Controller(
-        hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage,
-    )
+    controller = Win32Controller(hWnd=find_window())
     resource = Resource()
     tasker = Tasker()
     try:

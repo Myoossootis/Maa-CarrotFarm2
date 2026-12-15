@@ -4,21 +4,31 @@ import time
 
 try:
     from .configure_field_employee import (
-        Win32Controller, MaaWin32ScreencapMethodEnum, MaaWin32InputMethodEnum,
+        Win32Controller,
         find_window, screenshot,
     )
     from .order_template_click import template_hit, click_template_node
 except ImportError:
     from configure_field_employee import (
-        Win32Controller, MaaWin32ScreencapMethodEnum, MaaWin32InputMethodEnum,
+        Win32Controller,
         find_window, screenshot,
     )
     from order_template_click import template_hit, click_template_node
 
 
 def restaurant_visible(frame):
-    return (template_hit(frame, 'VerifyFarmEntryVisible') is not None
-            or template_hit(frame, 'ClickFarmEntryAlert') is not None) and template_hit(frame, 'VerifyRestaurantEntryVisible') is None
+    farm = template_hit(frame, 'VerifyFarmEntryVisible') or template_hit(frame, 'ClickFarmEntryAlert')
+    if not farm:
+        return False
+    restaurant = template_hit(frame, 'VerifyRestaurantEntryVisible')
+    if not restaurant:
+        return True
+    # In 108 the map icon above the farm button can also match the restaurant
+    # template. Require the distinct lower button AND the order notice board.
+    return bool(isinstance(farm,tuple) and isinstance(restaurant,tuple)
+                and farm[1][1] >= 1240 and restaurant[1][1] < 1210
+                and (template_hit(frame,'NormalOrdersClickNoticeBoard')
+                     or template_hit(frame,'NormalOrdersClickEmptyNoticeBoard')))
 
 
 def enter_restaurant(controller):
@@ -42,10 +52,7 @@ def enter_restaurant(controller):
 
 
 def main():
-    controller = Win32Controller(hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage)
+    controller = Win32Controller(hWnd=find_window())
     try:
         controller.set_screenshot_target_short_side(720)
         if not controller.post_connection().wait().succeeded:

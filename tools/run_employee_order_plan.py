@@ -11,8 +11,10 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 
-from maa.controller import Win32Controller
-from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+if __package__:
+    from .game_controller import Win32Controller
+else:
+    from game_controller import Win32Controller
 from maa.resource import Resource
 from maa.tasker import Tasker
 
@@ -142,12 +144,7 @@ def idle_allocation(controller, tasker, targets, *, allow_partial=False):
 def apply_jobs(allocation: dict, checkpoint=None, operation=None, *, allow_partial=False) -> dict:
     if not allocation["ready"] and not allow_partial:
         raise RuntimeError(f"order cannot be fully allocated: {allocation['unmet']}")
-    controller = Win32Controller(
-        hWnd=find_window(),
-        screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
-        mouse_method=MaaWin32InputMethodEnum.PostMessage,
-        keyboard_method=MaaWin32InputMethodEnum.PostMessage,
-    )
+    controller = Win32Controller(hWnd=find_window())
     resource = Resource()
     tasker = Tasker()
     saved: list[dict] = []

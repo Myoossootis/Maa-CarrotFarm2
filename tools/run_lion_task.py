@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 
 from tools import decoded_runtime as decoded, employee_operation as employees
-from tools import lion_task_operation as lion
+from tools import lion_task_operation as lion, lion_wait
 from tools.runtime_state import write_json
 from tools.task_control import check_cancelled
 
@@ -17,13 +17,22 @@ def full_snapshot(*,board=True):
 
 def counter_snapshot():
     data=decoded._request_report('lion_counter')
+    # An exhaustive miss can take longer than the allowed snapshot age.
+    # Discard the entire report. A fresh identity check precedes any navigation.
+    if data.get('family') == {'period': None}:
+        raise decoded.FamilyNotLoaded('本期贡献尚未加载')
     decoded.validate(data)
     return data
 
 
 def read_capacities(binding, slots, folder):
     from tools.lion_task_ui import LionUI
-    from tools.configure_field_employee import open_plan, editor_capacity, close_plan_dialog, close_employee_menu
+    from tools.configure_field_employee import SLOTS, open_plan, editor_capacity, close_plan_dialog, close_employee_menu
+    if binding.get('packageVersion') == '108':
+        data = lion_wait.read_fresh(decoded.snapshot)
+        lion.validate_task(binding, data, producing=True)
+        return {slot: decoded.employee_wave_limit(slot, data, SLOTS[slot]['capacity'])
+                for slot in slots if decoded.assignment_blocker(slot, data) is None}
     ui = LionUI(folder)
     result = {}
     try:
@@ -65,6 +74,7 @@ def wave_allocation(binding, data, capacities):
 
 
 def execute(record, *, prepare_only=False):
+    from tools import lion_ranch
     from tools.run_employee_order_plan import apply_jobs
     from tools.monitor_employee_products import monitor
     root = Path(record['folder']) / 'production'
@@ -76,28 +86,63 @@ def execute(record, *, prepare_only=False):
         return True
     if record['status'] in ('reward_intent', 'reward_unconfirmed', 'reward_claimed'):
         return claim(record)
+    last_state = None
     while True:
         check_cancelled()
-        data = decoded.snapshot()
+        data = lion_wait.read_fresh(decoded.snapshot)
         state = lion.validate_task(record['binding'], data)
-        print(f"[狮王] 槽位{binding['slot']} {product} {state['current']}/{binding['target']}，个人状态={state['status']}", flush=True)
+        if state != last_state:
+            print(f"[狮王] 槽位{binding['slot']} {product} {state['current']}/{binding['target']}，个人状态={state['status']}", flush=True)
+            last_state = state
         operation = employees.unfinished_active(root)
         if operation:
             if operation['allocation'].get('bound_lion') != record['binding']:
                 raise decoded.DecodeError('生产记录与本人任务不一致')
+        actions = record.get('ranchActions') or []
+        if actions and actions[-1]['status'] == 'intent':
+            if not lion_ranch.reconcile(record, lion_ranch.observe(binding, data)):
+                raise decoded.DecodeError('上一笔牧场或磨坊操作未确认，禁止重发')
+            continue
+        if binding['packageVersion'] == '108' and not prepare_only:
+            if lion_wait.background(binding['deadlineUnix'], record, lion.save):
+                continue  # Revalidate the account, task, employees and stock after a long pause.
+        if binding.get('kind')=='party_takeout':
+            from tools import lion_orders
+            if prepare_only:
+                return False
+            if not record.get('ordersReturned') or lion_orders.has_pending(record):
+                lion_orders.advance(record,data)
+                continue
         if state['status'] == 2 and state['current'] >= record['binding']['target']:
+            lion_wait.clear(record)
             record['unfinished_production_preserved'] = operation['assignment_id'] if operation else None
             lion.save(record)
             return claim(record)
+        if binding.get('kind')=='party_takeout':
+            raise decoded.DecodeError('返回后餐厅进度发生改变，未重复交单')
+        if not operation and product == '牛肉' and (actions or lion_ranch.enabled(data)):
+            if employees.unfinished_active():
+                raise decoded.DecodeError('员工仍有未决操作，不能使用一键养殖')
+            if prepare_only:
+                return False
+            lion_ranch.advance(record, data)
+            continue
+        if (operation is None and binding['packageVersion']=='108' and not prepare_only
+                and binding.get('needsFeed') is True and any(s.startswith('ranch_') for s in slots)):
+            from tools import lion_supply
+            remaining = binding['target']-state['current']
+            if decoded.item_count(19,data)<remaining or lion_supply.in_progress(record):
+                lion_supply.resume_bound(record,data,remaining)
+                continue
         if operation is None:
             old = employees.unfinished_active()
             if old:
                 # Only a positively cleared saved record can be archived, never an intent.
                 employees.supersede_cleared_plans(old, data)
             if not any(decoded.assignment_blocker(slot, data) is None for slot in slots):
-                print('[狮王] 能生产目标产物的岗位仍忙，等待并保留原计划。', flush=True)
-                time.sleep(20)
+                lion_wait.checkpoint(record, lion.save, '等待生产岗位空闲', 60, detail=product)
                 continue
+            lion_wait.clear(record)
             caps = read_capacities(binding, slots, Path(record['folder']) / 'capacity')
             operation = employees.begin(wave_allocation(record['binding'], decoded.snapshot(), caps), root=root)
             record['waves'].append(operation['assignment_id'])
@@ -156,7 +201,7 @@ def claim(record):
     if record['status'] == 'reward_claimed':
         return return_after_reward(record)
     if record['status'] in ('reward_intent', 'reward_unconfirmed'):
-        after = decoded.snapshot()
+        after = lion_wait.read_fresh(decoded.snapshot)
         if lion.reward_confirmed(binding, record['reward_before'], after):
             record.update(status='reward_claimed', completed_tasks=1, reward_recovered=True, reward_after=after)
             lion.save(record)
@@ -172,19 +217,29 @@ def claim(record):
         if state['status'] != 2 or state['current'] < binding['target']:
             raise decoded.DecodeError('领奖前本人任务身份／FINISH状态未确认')
         frame = ui.frame('reward_ready')
-        slot_label = ui.text((56, 879, 75, 44), frame)
-        detail = ui.text((195, 885, 401, 77), frame)
+        ui.check_detail(binding['slot'])
         button = ui.text((245, 1025, 235, 65), frame)
-        if slot_label != str(binding['slot']) or f"{binding['target']}/{binding['target']}" not in detail or button not in ('领取', '领取奖励'):
-            raise decoded.DecodeError(f'领奖页面不一致，未点击：槽{slot_label}，{detail}，按钮{button}')
+        if button not in ('领取', '领取奖励'):
+            raise decoded.DecodeError('未定位到领奖控件，未点击')
+        before = full_snapshot(board=False)
+        if lion.validate_task(binding,before) != state:
+            raise decoded.DecodeError('点击领奖前任务进度改变')
         # The immutable before state and intent precede the only reward click.
+        from tools.maa_frame_normalize import BackgroundInputBlocked
+        old_status = record['status']
         record.update(status='reward_intent', reward_before=before, automatic_retry_allowed=False)
         lion.save(record)
-        ui.click_label(button, (245, 1025, 235, 65))
+        try:
+            ui.click_label(button, (245, 1025, 235, 65))
+        except BackgroundInputBlocked:
+            record['status'] = old_status
+            record.pop('reward_before', None)
+            lion.save(record)
+            raise
         deadline = time.monotonic() + 15
         while True:
             check_cancelled()
-            after = decoded.snapshot()
+            after = lion_wait.read_fresh(decoded.snapshot)
             if lion.reward_confirmed(binding, before, after):
                 record.update(status='reward_claimed', completed_tasks=1, reward_after=after)
                 lion.save(record)
@@ -230,11 +285,12 @@ def main():
     parser.add_argument('--prepare-production-only', action='store_true')
     args = parser.parse_args()
     if not args.apply:
-        print('预览：仅一个本人已接收获UP，限已核对产物与岗位；员工分批生产并回读任务进度，不接新任务。')
+        print('预览：仅一个本人已接收获或餐厅UP，核对岗位和任务进度，不接新任务。')
         return 0
     from tools.lion_task_ui import LionUI
     from tools.ui_worker import workflow_lock
-    with workflow_lock():
+    from tools.task_control import stop_on_escape
+    with workflow_lock(), stop_on_escape():
         from tools.lion_loop_operation import guard_independent
         guard_independent()
         # Resolve a completed acquisition before consulting the older one-task
@@ -247,8 +303,10 @@ def main():
             try:
                 ui.open_board()
                 data = full_snapshot()
-                write_json(root / 'initial.json', data)
-                record = lion.begin(data, root=root)
+                selected = None
+                if root != lion.ROOT:
+                    selected = employees.read(root.parent / 'acquisition.json')
+                record = lion.begin(data, root=root, selected=selected)
                 ui.leave_board()
             finally:
                 ui.close()

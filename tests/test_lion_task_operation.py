@@ -105,7 +105,7 @@ class LionTaskOperationTests(unittest.TestCase):
     def test_reward_intent_is_persisted_before_one_click_and_recovery_never_clicks(self):
         before = data(204, 2);after = rewarded(before);record = self.record(before)
         ui = Mock()
-        ui.text.side_effect = ['66', '安排苹果收获204/204个苹果', '领取奖励']
+        ui.text.side_effect = ['领取奖励']
         def click(*_):
             persisted = employees.read(self.folder / 'task.json')
             self.assertEqual(persisted['status'], 'reward_intent')

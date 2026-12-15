@@ -100,7 +100,7 @@ def refill_button(tasker, frame):
 
 
 def checked_full(frame):
-    roi = (565, 910, 60, 60)
+    roi = (565, 910, 60, 84)
     yes = hit(frame, 'mill_full_checked.png', roi, .8)
     no = hit(frame, 'mill_full_unchecked.png', roi, .8)
     if yes and (not no or yes[0] > no[0] + .05):

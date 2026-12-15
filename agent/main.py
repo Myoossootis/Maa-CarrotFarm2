@@ -43,6 +43,8 @@ def main():
         'RunOwnLionUP': production_actions.RunOwnLionUP(),
         'RunLionAcquisition': production_actions.RunLionAcquisition(),
         'RunLionLoop': production_actions.RunLionLoop(),
+        'RunFarmReset': production_actions.RunFarmReset(),
+        'RunLionRestaurant': production_actions.RunLionRestaurant(),
     }
     for name, action in actions.items():
         if not AgentServer.register_custom_action(name, action):
